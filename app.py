@@ -1,0 +1,1276 @@
+import os
+import re
+import textwrap
+from datetime import datetime
+from pathlib import Path
+
+import requests
+import streamlit as st
+import streamlit.components.v1 as components
+from dotenv import load_dotenv
+from langchain_core.tools import tool
+from langchain_google_genai import ChatGoogleGenerativeAI
+from deepagents import create_deep_agent
+
+# Load environment variables from .env
+load_dotenv(override=True)
+
+REPORTS_DIR = Path("generated_reports")
+REPORTS_DIR.mkdir(exist_ok=True)
+
+# Ensure Streamlit's root primaryColor is Matcha green (#265C44) instead of default red
+STREAMLIT_DIR = Path(".streamlit")
+STREAMLIT_DIR.mkdir(exist_ok=True)
+CONFIG_TOML = STREAMLIT_DIR / "config.toml"
+if not CONFIG_TOML.exists() or "#265C44" not in CONFIG_TOML.read_text(encoding="utf-8", errors="ignore"):
+    CONFIG_TOML.write_text(
+        '[theme]\n'
+        'base = "light"\n'
+        'primaryColor = "#265C44"\n'
+        'backgroundColor = "#F3F7F4"\n'
+        'secondaryBackgroundColor = "#E8F0EB"\n'
+        'textColor = "#16221C"\n',
+        encoding="utf-8",
+    )
+
+
+# =========================================================
+# 1. WEATHER & PDF TOOLS (FAST, RELIABLE, NO EXTRA API KEY)
+# =========================================================
+
+WEATHER_CODE_MAP = {
+    0: "Clear sky",
+    1: "Mainly clear",
+    2: "Partly cloudy",
+    3: "Overcast",
+    45: "Foggy",
+    48: "Depositing rime fog",
+    51: "Light drizzle",
+    53: "Moderate drizzle",
+    55: "Dense drizzle",
+    61: "Slight rain",
+    63: "Moderate rain",
+    65: "Heavy rain",
+    71: "Slight snow fall",
+    73: "Moderate snow fall",
+    75: "Heavy snow fall",
+    80: "Slight rain showers",
+    81: "Moderate rain showers",
+    82: "Violent rain showers",
+    95: "Thunderstorm",
+    96: "Thunderstorm with slight hail",
+    99: "Thunderstorm with heavy hail",
+}
+
+
+def _http_get_json(url: str, params: dict, attempts: int = 3) -> dict:
+    """Resilient HTTP GET helper to prevent connection abort / transient socket errors."""
+    last_err = None
+    headers = {
+        "User-Agent": "SkyNotesWeatherZine/1.0 (Streamlit)",
+        "Connection": "close",
+    }
+    for _ in range(attempts):
+        try:
+            with requests.Session() as session:
+                resp = session.get(url, params=params, headers=headers, timeout=10)
+                resp.raise_for_status()
+                return resp.json()
+        except Exception as exc:
+            last_err = exc
+    raise RuntimeError(f"Network request failed: {last_err}")
+
+
+def _extract_city_name(raw_query: str) -> str:
+    """Extract a clean city token from natural language weather prompts."""
+    cleaned = re.sub(
+        r"\b(check|live|weather|in|and|predict|any|storms?|or|rain|the|next|24|hours?|forecast|for)\b",
+        " ",
+        raw_query,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"[^a-zA-Z\s-]", " ", cleaned).strip()
+    return cleaned.split()[0] if cleaned else raw_query.strip()
+
+
+@tool
+def get_live_weather_and_storm_telemetry(city: str) -> str:
+    """Fetch live weather, wind, humidity, pressure, and 24-hour storm/rain probabilities for any city."""
+    target_city = _extract_city_name(city)
+    try:
+        geo_data = _http_get_json(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            {"name": target_city, "count": 1, "language": "en", "format": "json"},
+        )
+        results = geo_data.get("results") or []
+        if not results and target_city != city.strip():
+            geo_data = _http_get_json(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                {"name": city.strip(), "count": 1, "language": "en", "format": "json"},
+            )
+            results = geo_data.get("results") or []
+
+        if not results:
+            return f"Could not find location coordinates for '{city}'."
+
+        place = results[0]
+        lat = place["latitude"]
+        lon = place["longitude"]
+        resolved_name = place.get("name", target_city)
+        country = place.get("country", "")
+        admin1 = place.get("admin1", "")
+
+        wx = _http_get_json(
+            "https://api.open-meteo.com/v1/forecast",
+            {
+                "latitude": lat,
+                "longitude": lon,
+                "current": (
+                    "temperature_2m,relative_humidity_2m,apparent_temperature,"
+                    "precipitation,rain,weather_code,surface_pressure,"
+                    "wind_speed_10m,wind_gusts_10m"
+                ),
+                "hourly": (
+                    "temperature_2m,precipitation_probability,precipitation,"
+                    "weather_code,wind_gusts_10m"
+                ),
+                "forecast_days": 2,
+                "timezone": "auto",
+            },
+        )
+
+        curr = wx.get("current", {})
+        w_code = curr.get("weather_code", 0)
+        condition = WEATHER_CODE_MAP.get(w_code, f"Weather code {w_code}")
+
+        hourly = wx.get("hourly", {})
+        times = hourly.get("time", [])[:24]
+        probs = hourly.get("precipitation_probability", [])[:24]
+        precips = hourly.get("precipitation", [])[:24]
+        codes = hourly.get("weather_code", [])[:24]
+        gusts = hourly.get("wind_gusts_10m", [])[:24]
+
+        max_rain_prob = max([p for p in probs if p is not None], default=0)
+        max_gust = max(
+            [g for g in gusts if g is not None],
+            default=curr.get("wind_gusts_10m", 0),
+        )
+
+        storm_hours = []
+        for t, p, pr, c, g in zip(times, probs, precips, codes, gusts):
+            if (
+                (p is not None and p >= 45)
+                or (c in (80, 81, 82, 95, 96, 99))
+                or (g is not None and g >= 45)
+            ):
+                hour_label = t.split("T")[-1] if "T" in t else t
+                desc = WEATHER_CODE_MAP.get(c, "Unsettled")
+                storm_hours.append(
+                    f"- {hour_label}: {desc}, Rain Prob {p}%, Precip {pr} mm, Gusts {g} km/h"
+                )
+
+        if max_rain_prob >= 70 or any(c in (95, 96, 99) for c in codes) or (max_gust or 0) >= 55:
+            storm_risk = "HIGH STORM / SEVERE RAIN RISK"
+        elif max_rain_prob >= 35 or (max_gust or 0) >= 38:
+            storm_risk = "MODERATE RAIN / GUSTY WIND RISK"
+        else:
+            storm_risk = "LOW STORM RISK (STABLE CONDITIONS)"
+
+        location_label = ", ".join(part for part in [resolved_name, admin1, country] if part)
+        storm_breakdown = (
+            "\n".join(storm_hours[:6])
+            if storm_hours
+            else "- No significant rain or storm spikes in the next 24 hours."
+        )
+
+        return (
+            f"LOCATION: {location_label} ({lat:.2f}, {lon:.2f})\n"
+            f"OBSERVATION TIME: {curr.get('time', 'N/A')} ({wx.get('timezone', 'local')})\n"
+            f"CURRENT CONDITION: {condition}\n"
+            f"TEMPERATURE: {curr.get('temperature_2m')} °C (Feels like {curr.get('apparent_temperature')} °C)\n"
+            f"HUMIDITY: {curr.get('relative_humidity_2m')}%\n"
+            f"WIND: {curr.get('wind_speed_10m')} km/h (Gusts up to {curr.get('wind_gusts_10m')} km/h)\n"
+            f"SURFACE PRESSURE: {curr.get('surface_pressure')} hPa\n"
+            f"24H PEAK RAIN PROBABILITY: {max_rain_prob}%\n"
+            f"24H PEAK WIND GUSTS: {max_gust} km/h\n"
+            f"STORM ASSESSMENT: {storm_risk}\n"
+            f"NOTABLE 24H WINDOWS:\n{storm_breakdown}"
+        )
+    except Exception as exc:
+        return f"Telemetry lookup failed for '{city}': {exc}"
+
+
+def _write_minimal_fallback_pdf(pdf_path: Path, title: str, body: str) -> None:
+    """Zero-dependency pure-Python PDF writer so PDF generation never fails."""
+    clean_lines = [title, "=" * min(len(title), 65), ""]
+    for raw_line in body.splitlines():
+        ascii_line = raw_line.encode("latin-1", "replace").decode("latin-1")
+        wrapped = textwrap.wrap(ascii_line, width=82) or [""]
+        clean_lines.extend(wrapped)
+    clean_lines = clean_lines[:52]
+
+    content_ops = ["BT", "/F1 10 Tf", "50 760 Td", "13 TL"]
+    for line in clean_lines:
+        escaped = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        content_ops.append(f"({escaped}) Tj")
+        content_ops.append("T*")
+    content_ops.append("ET")
+    stream_bytes = "\n".join(content_ops).encode("latin-1")
+
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        (
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+        ),
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        f"5 0 obj << /Length {len(stream_bytes)} >> stream\n".encode("latin-1")
+        + stream_bytes
+        + b"\nendstream endobj\n",
+    ]
+
+    header = b"%PDF-1.4\n"
+    offsets = []
+    body_blob = bytearray(header)
+    for obj in objects:
+        offsets.append(len(body_blob))
+        body_blob.extend(obj)
+
+    xref_offset = len(body_blob)
+    xref = [f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode("latin-1")]
+    for off in offsets:
+        xref.append(f"{off:010d} 00000 n \n".encode("latin-1"))
+
+    trailer = (
+        f"trailer << /Size {len(objects) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref_offset}\n%%EOF\n"
+    ).encode("latin-1")
+
+    pdf_path.write_bytes(bytes(body_blob) + b"".join(xref) + trailer)
+
+
+@tool
+def save_weather_bulletin_pdf(city_or_topic: str, headline: str, bulletin_body: str) -> str:
+    """Save a formatted news-feed weather & storm PDF bulletin into generated_reports/ and return its file path."""
+    safe_slug = (
+        re.sub(r"[^a-zA-Z0-9]+", "_", city_or_topic.strip()).strip("_")
+        or "Weather_Report"
+    )
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    pdf_path = REPORTS_DIR / f"{safe_slug}_{timestamp}.pdf"
+
+    clean_headline = re.sub(r"[#*_`]+", "", headline).strip()
+    clean_body = re.sub(r"[#*_`]+", "", bulletin_body).strip()
+    issued_stamp = (
+        f"SkyNotes Meteorological Dispatch  |  "
+        f"Issued {datetime.now().strftime('%B %d, %Y at %I:%M %p')}"
+    )
+
+    try:
+        from fpdf import FPDF
+
+        pdf = FPDF()
+        pdf.set_auto_page_break(auto=True, margin=16)
+        pdf.add_page()
+
+        pdf.set_fill_color(38, 92, 68)
+        pdf.rect(0, 0, 210, 24, style="F")
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Helvetica", "B", 13)
+        pdf.set_xy(14, 8)
+        pdf.cell(0, 8, "SKYNOTES WEATHER & STORM DISPATCH")
+
+        pdf.set_text_color(88, 105, 96)
+        pdf.set_font("Helvetica", "", 9)
+        pdf.set_xy(14, 29)
+        pdf.cell(0, 6, issued_stamp.encode("latin-1", "replace").decode("latin-1"))
+
+        pdf.set_text_color(22, 34, 28)
+        pdf.set_font("Helvetica", "B", 15)
+        pdf.set_xy(14, 38)
+        pdf.multi_cell(
+            182, 8, clean_headline.encode("latin-1", "replace").decode("latin-1")
+        )
+
+        pdf.ln(3)
+        pdf.set_draw_color(215, 227, 220)
+        pdf.line(14, pdf.get_y(), 196, pdf.get_y())
+        pdf.ln(5)
+
+        pdf.set_font("Helvetica", "", 11)
+        pdf.set_text_color(35, 45, 40)
+        pdf.multi_cell(
+            182, 6.5, clean_body.encode("latin-1", "replace").decode("latin-1")
+        )
+        pdf.output(str(pdf_path))
+    except Exception:
+        full_text = f"{issued_stamp}\n\n{clean_headline}\n\n{clean_body}"
+        _write_minimal_fallback_pdf(
+            pdf_path, "SKYNOTES WEATHER & STORM DISPATCH", full_text
+        )
+
+    return f"PDF saved successfully at: {pdf_path.as_posix()}"
+
+
+# =========================================================
+# 2. LANGCHAIN DEEP AGENT & SUBAGENTS (GEMINI)
+# =========================================================
+
+def _build_gemini_model() -> ChatGoogleGenerativeAI:
+    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    return ChatGoogleGenerativeAI(
+        model="gemini-3.1-flash-lite",
+        api_key=api_key,
+        vertexai=False,
+        temperature=0.2,
+        max_retries=3,
+        timeout=35,
+    )
+
+
+SUPERVISOR_PROMPT = """You are the fast Lead Weather & Storm Desk Editor for SkyNotes.
+When a user asks about weather, rain, or storm forecasts for a city:
+1. Delegate once to `live-weather-meteorologist` to get live telemetry.
+2. Delegate once to `news-feed-pdf-editor` to save the PDF bulletin via `save_weather_bulletin_pdf`.
+3. Immediately return a concise, crisp markdown summary with key metrics, storm outlook, and PDF filename. Do not over-elaborate."""
+
+
+@st.cache_resource
+def load_weather_deep_agent():
+    llm = _build_gemini_model()
+
+    meteorologist_subagent = {
+        "name": "live-weather-meteorologist",
+        "description": "Fetches live weather telemetry, wind gusts, pressure, and 24-hour storm probabilities for a city.",
+        "system_prompt": (
+            "Call `get_live_weather_and_storm_telemetry` once for the city and return exact figures concisely."
+        ),
+        "tools": [get_live_weather_and_storm_telemetry],
+        "model": llm,
+    }
+
+    news_editor_subagent = {
+        "name": "news-feed-pdf-editor",
+        "description": "Formats meteorological findings into a clean editorial news bulletin and saves it as a PDF file.",
+        "system_prompt": (
+            "Write a short, clear weather & storm bulletin and call `save_weather_bulletin_pdf` once."
+        ),
+        "tools": [save_weather_bulletin_pdf],
+        "model": llm,
+    }
+
+    return create_deep_agent(
+        model=llm,
+        system_prompt=SUPERVISOR_PROMPT,
+        subagents=[meteorologist_subagent, news_editor_subagent],
+    )
+
+
+# =========================================================
+# 3. SKYNOTES CLOUD ZINE UI
+# =========================================================
+
+def extract_final_text(result) -> str:
+    """Safely extract readable markdown/text from LangChain/DeepAgent output."""
+    if result is None:
+        return ""
+    if isinstance(result, str):
+        return result.strip()
+    if isinstance(result, dict):
+        messages = result.get("messages")
+        if isinstance(messages, list) and messages:
+            for msg in reversed(messages):
+                role = getattr(msg, "type", None) or (
+                    msg.get("role") if isinstance(msg, dict) else None
+                )
+                content = (
+                    getattr(msg, "content", None)
+                    if not isinstance(msg, dict)
+                    else msg.get("content")
+                )
+                if role in ("ai", "assistant", None) and content:
+                    if isinstance(content, str) and content.strip():
+                        return content.strip()
+                    if isinstance(content, list):
+                        parts = []
+                        for block in content:
+                            if isinstance(block, str):
+                                parts.append(block)
+                            elif isinstance(block, dict) and block.get("type") == "text":
+                                parts.append(block.get("text", ""))
+                        joined = "\n".join(p.strip() for p in parts if p and p.strip())
+                        if joined:
+                            return joined
+        for key in ("output", "final_response", "report", "text"):
+            val = result.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return str(result).strip()
+
+
+def find_latest_pdf() -> Path | None:
+    pdfs = sorted(
+        REPORTS_DIR.glob("*.pdf"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    return pdfs[0] if pdfs else None
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _fetch_pin_telemetry(city_name: str) -> dict:
+    """Fetch lightweight live telemetry for barometric trend, 24h scrubber & storm index."""
+    clean_city = _extract_city_name(city_name) or "Lahore"
+    try:
+        geo = _http_get_json(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            {"name": clean_city, "count": 1, "language": "en", "format": "json"},
+            attempts=2,
+        )
+        locs = geo.get("results") or []
+        if not locs:
+            return {}
+        loc = locs[0]
+        wx = _http_get_json(
+            "https://api.open-meteo.com/v1/forecast",
+            {
+                "latitude": loc["latitude"],
+                "longitude": loc["longitude"],
+                "current": (
+                    "temperature_2m,relative_humidity_2m,wind_gusts_10m,"
+                    "surface_pressure,weather_code"
+                ),
+                "hourly": "temperature_2m,precipitation_probability,weather_code",
+                "forecast_days": 2,
+                "timezone": "auto",
+            },
+            attempts=2,
+        )
+        curr = wx.get("current", {})
+        hourly = wx.get("hourly", {}) or {}
+        temps = (hourly.get("temperature_2m") or [])[:25]
+        probs = (hourly.get("precipitation_probability") or [])[:25]
+        codes = (hourly.get("weather_code") or [])[:24]
+
+        peak_rain = max([p for p in probs[:24] if p is not None], default=0)
+        has_storm = any(c in (95, 96, 99) for c in codes if c is not None)
+
+        return {
+            "name": loc.get("name", clean_city),
+            "temp": curr.get("temperature_2m"),
+            "humidity": curr.get("relative_humidity_2m") or 0,
+            "gusts": curr.get("wind_gusts_10m") or 0,
+            "pressure": curr.get("surface_pressure") or 1014,
+            "code": curr.get("weather_code", 0),
+            "peak_rain": int(peak_rain),
+            "has_storm": bool(has_storm),
+            "hourly_temps": temps,
+            "hourly_probs": probs,
+        }
+    except Exception:
+        return {}
+
+
+def inject_cloud_zine_css():
+    st.markdown(
+        """
+        <style>
+        @import url('https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,500;0,9..144,700;1,9..144,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+        :root, .stApp, [data-testid="stAppViewContainer"] {
+            --primary-color: #265C44 !important;
+            --st-primary-color: #265C44 !important;
+            --zine-bg: #F3F7F4;
+            --zine-surface: #FFFFFF;
+            --zine-tint: #E4EFE8;
+            --zine-deep: #265C44;
+            --zine-hover: #1C4633;
+            --zine-soft: #D3E6DA;
+            --ink: #16221C;
+            --muted: #586960;
+            --line: #D7E3DC;
+        }
+
+        .stApp {
+            background-color: #F3F7F4;
+            background-image:
+                radial-gradient(circle at 12% 10%, rgba(163, 206, 179, 0.28) 0%, transparent 38%),
+                radial-gradient(circle at 88% 18%, rgba(186, 222, 200, 0.24) 0%, transparent 42%),
+                radial-gradient(#C7D8CE 0.85px, transparent 0.85px);
+            background-size: 100% 100%, 100% 100%, 20px 20px;
+            color: #16221C;
+            font-family: 'Plus Jakarta Sans', sans-serif;
+        }
+
+        header[data-testid="stHeader"] {
+            background: transparent;
+        }
+
+        [data-testid="stSidebar"] {
+            background-color: #E8F0EB;
+            border-right: 1px solid var(--line);
+        }
+
+        .zine-headline {
+            font-family: 'Fraunces', Georgia, serif;
+            font-size: clamp(1.85rem, 3.2vw, 2.55rem);
+            font-weight: 700;
+            line-height: 1.12;
+            color: var(--ink);
+            margin: 0 0 0.45rem 0;
+            letter-spacing: -0.02em;
+        }
+
+        .zine-headline em {
+            font-style: italic;
+            color: var(--zine-deep);
+            font-weight: 500;
+        }
+
+        .zine-deck {
+            color: var(--muted);
+            font-size: 0.92rem;
+            line-height: 1.55;
+            margin: 0;
+        }
+
+        .pin-kicker {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.72rem;
+            text-transform: uppercase;
+            letter-spacing: 0.07em;
+            color: var(--zine-deep);
+            font-weight: 600;
+            margin-bottom: 0.35rem;
+        }
+
+        .pin-stat-sub {
+            font-size: 0.84rem;
+            color: var(--muted);
+            margin-top: 0.25rem;
+            line-height: 1.5;
+        }
+
+        .dispatch-banner {
+            background: var(--zine-tint);
+            border: 1px solid #B5D2C1;
+            border-radius: 18px;
+            padding: 0.75rem 1.15rem;
+            margin-bottom: 0.75rem;
+            display: flex;
+            flex-wrap: wrap;
+            gap: 0.65rem;
+            align-items: center;
+            justify-content: space-between;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.75rem;
+            color: var(--zine-deep);
+        }
+
+        .live-dot-pill {
+            background: var(--zine-deep);
+            color: #FFFFFF;
+            padding: 0.22rem 0.68rem;
+            border-radius: 999px;
+            font-weight: 600;
+        }
+
+        /* Clean white rounded containers matching the video workbench cards */
+        div[data-testid="stVerticalBlockBorderWrapper"] {
+            background-color: #FFFFFF !important;
+            border: 1px solid #D7E3DC !important;
+            border-radius: 24px !important;
+            padding: 1.15rem 1.3rem !important;
+            box-shadow: 0 12px 28px -18px rgba(22, 34, 28, 0.12) !important;
+        }
+
+        div[data-testid="stForm"] {
+            background: linear-gradient(160deg, #E2EFE7 0%, #F8FBF9 100%) !important;
+            border: 1.5px solid #B5D2C1 !important;
+            border-radius: 24px !important;
+            padding: 1.25rem 1.4rem !important;
+            box-shadow: 0 12px 28px -18px rgba(38, 92, 68, 0.16) !important;
+        }
+
+        div[data-testid="stTextInput"] input {
+            background-color: #FFFFFF !important;
+            border: 1.5px solid #BBD5C6 !important;
+            border-radius: 15px !important;
+            color: var(--ink) !important;
+            padding: 0.65rem 0.95rem !important;
+            font-size: 0.95rem !important;
+        }
+
+        div[data-testid="stTextInput"] input:focus {
+            border-color: var(--zine-deep) !important;
+            box-shadow: 0 0 0 3px rgba(38, 92, 68, 0.15) !important;
+        }
+
+        div[data-testid="stFormSubmitButton"] button,
+        button[data-testid="baseButton-primary"],
+        button[kind="primary"] {
+            background-color: #265C44 !important;
+            background: #265C44 !important;
+            color: #FFFFFF !important;
+            border: 1px solid #265C44 !important;
+            border-radius: 999px !important;
+            padding: 0.58rem 1.4rem !important;
+            font-weight: 600 !important;
+            transition: transform 0.15s ease, background-color 0.15s ease !important;
+        }
+
+        div[data-testid="stFormSubmitButton"] button:hover,
+        button[data-testid="baseButton-primary"]:hover,
+        button[kind="primary"]:hover {
+            background-color: #1C4633 !important;
+            background: #1C4633 !important;
+            border-color: #1C4633 !important;
+            color: #FFFFFF !important;
+            transform: translateY(-1px);
+        }
+
+        div[data-testid="stDownloadButton"] button,
+        div[data-testid="stButton"] button:not([kind="primary"]) {
+            border-radius: 999px !important;
+            border: 1px solid #C0D8CA !important;
+            background-color: #FFFFFF !important;
+            color: var(--ink) !important;
+            font-weight: 500 !important;
+        }
+
+        div[data-testid="stDownloadButton"] button:hover,
+        div[data-testid="stButton"] button:not([kind="primary"]):hover {
+            border-color: var(--zine-deep) !important;
+            color: var(--zine-deep) !important;
+            background-color: var(--zine-tint) !important;
+        }
+
+        /* Force green (#265C44) across Streamlit slider, progress bar & checkbox */
+        div[data-testid="stSlider"] [role="slider"] {
+            background-color: #265C44 !important;
+            border-color: #265C44 !important;
+        }
+        div[data-testid="stSlider"] [data-testid="stThumbValue"] {
+            color: #265C44 !important;
+            font-weight: 700 !important;
+        }
+        /* BaseWeb slider active track & tick/bar styling */
+        div[data-testid="stSlider"] [data-baseweb="slider"] > div > div > div:first-child,
+        div[data-testid="stSlider"] [data-baseweb="slider"] div[style*="background"] {
+            background-color: #265C44 !important;
+        }
+        div[data-testid="stSlider"] [data-baseweb="slider"] div[role="slider"] {
+            background-color: #265C44 !important;
+            box-shadow: 0 0 0 4px rgba(38, 92, 68, 0.2) !important;
+        }
+
+        div[data-testid="stProgress"] div[role="progressbar"] > div > div,
+        div[data-testid="stProgress"] div[role="progressbar"] > div {
+            background-color: #265C44 !important;
+        }
+
+        /* Checkbox outer box & checked state in matcha green */
+        div[data-testid="stCheckbox"] input {
+            accent-color: #265C44 !important;
+        }
+        div[data-testid="stCheckbox"] label > span:first-child,
+        div[data-testid="stCheckbox"] [data-baseweb="checkbox"] > div:first-child {
+            border-color: #265C44 !important;
+        }
+        div[data-testid="stCheckbox"] input:checked + span,
+        div[data-testid="stCheckbox"] [data-baseweb="checkbox"] > div:first-child:has(svg),
+        div[data-testid="stCheckbox"] [data-baseweb="checkbox"] [aria-checked="true"] {
+            background-color: #265C44 !important;
+            border-color: #265C44 !important;
+        }
+        div[data-testid="stCheckbox"] svg {
+            color: #FFFFFF !important;
+            fill: #FFFFFF !important;
+        }
+        </style>
+        """,
+        unsafe_allow_html=True,
+    )
+    components.html(
+        """
+        <script>
+        (function() {
+          const MATCHA = "#265C44";
+          const MATCHA_GLOW = "rgba(38, 92, 68, 0.22)";
+
+          function applyMatchaControls() {
+            const doc = window.parent ? window.parent.document : document;
+            if (!doc) return;
+
+            // 1. Style BaseWeb slider active fill bar & thumb
+            doc.querySelectorAll('[data-testid="stSlider"]').forEach((sliderRoot) => {
+              const thumb = sliderRoot.querySelector('[role="slider"]');
+              if (thumb) {
+                thumb.style.setProperty("background-color", MATCHA, "important");
+                thumb.style.setProperty("border-color", MATCHA, "important");
+                thumb.style.setProperty("box-shadow", `0 0 0 4px ${MATCHA_GLOW}`, "important");
+              }
+
+              // BaseWeb renders the filled portion of the track as a sibling/child bar with inline red/pink background
+              sliderRoot.querySelectorAll('div[data-baseweb="slider"] div').forEach((el) => {
+                if (el === thumb || el.contains(thumb)) return;
+                const bg = (el.style && el.style.backgroundColor) || "";
+                const h = el.getBoundingClientRect ? el.getBoundingClientRect().height : 0;
+                if (
+                  (h > 0 && h <= 10) ||
+                  bg.includes("255, 75, 75") ||
+                  bg.includes("rgb(255") ||
+                  bg.includes("red")
+                ) {
+                  if (bg.includes("255, 75, 75") || bg.includes("red") || el.getAttribute("role") === "slider") {
+                    el.style.setProperty("background-color", MATCHA, "important");
+                  }
+                }
+              });
+
+              // Also check the track bar immediately preceding/wrapping the active fill
+              const trackContainer = sliderRoot.querySelector('[data-baseweb="slider"] > div > div');
+              if (trackContainer) {
+                Array.from(trackContainer.children).forEach((child) => {
+                  const styleAttr = child.getAttribute("style") || "";
+                  if (styleAttr.includes("width") && !styleAttr.includes("100%")) {
+                    child.style.setProperty("background-color", MATCHA, "important");
+                  }
+                });
+              }
+            });
+
+            // 2. Style checked BaseWeb / Streamlit checkboxes
+            doc.querySelectorAll('[data-testid="stCheckbox"]').forEach((cbRoot) => {
+              const input = cbRoot.querySelector('input[type="checkbox"]');
+              const isChecked = input ? input.checked : false;
+              const box =
+                cbRoot.querySelector('[data-baseweb="checkbox"] > div:first-child') ||
+                cbRoot.querySelector('label > span:first-child');
+              if (box) {
+                box.style.setProperty("border-color", MATCHA, "important");
+                if (isChecked) {
+                  box.style.setProperty("background-color", MATCHA, "important");
+                } else {
+                  box.style.setProperty("background-color", "#FFFFFF", "important");
+                }
+              }
+            });
+          }
+
+          applyMatchaControls();
+          const observer = new MutationObserver(applyMatchaControls);
+          const target = (window.parent && window.parent.document && window.parent.document.body) || document.body;
+          if (target) {
+            observer.observe(target, { childList: true, subtree: true, attributes: true });
+          }
+          window.parent && window.parent.addEventListener("pointermove", applyMatchaControls, { passive: true });
+          window.parent && window.parent.addEventListener("pointerup", applyMatchaControls, { passive: true });
+        })();
+        </script>
+        """,
+        height=0,
+    )
+
+
+def _render_live_radar_component(
+    city_label: str,
+    horizon_hr: int,
+    slot_temp: str,
+    press_val: float,
+    wind_gust: float,
+    slot_rain: int,
+    has_storm: bool,
+) -> None:
+    """Render an interactive animated Doppler radar canvas matching the workbench preview."""
+    safe_city = re.sub(r"[^a-zA-Z0-9\s-]", "", city_label).strip() or "Lahore"
+    safe_temp = re.sub(r"[^0-9.\-°C]", "", slot_temp).strip() or "22.0°C"
+    storm_flag = "true" if has_storm else "false"
+    cell_count = max(1, 2 + int(slot_rain) // 28)
+
+    radar_html = f"""
+    <!DOCTYPE html>
+    <html>
+    <head>
+      <style>
+        body {{
+          margin: 0;
+          padding: 0;
+          background: transparent;
+          font-family: 'JetBrains Mono', monospace;
+        }}
+        canvas {{
+          width: 100%;
+          height: 220px;
+          display: block;
+          border-radius: 18px;
+          background: #0F241C;
+          border: 1px solid #2A4E3E;
+        }}
+      </style>
+    </head>
+    <body>
+      <canvas id="rc"></canvas>
+      <script>
+        const canvas = document.getElementById("rc");
+        const ctx = canvas.getContext("2d");
+        let angle = 0;
+
+        function resize() {{
+          const dpr = window.devicePixelRatio || 1;
+          canvas.width = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+          canvas.height = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }}
+
+        function draw() {{
+          const w = canvas.clientWidth || 560;
+          const h = canvas.clientHeight || 220;
+          const cx = w * 0.34;
+          const cy = h * 0.5;
+          const maxR = Math.min(w * 0.27, h * 0.42);
+          const rainProb = {int(slot_rain)};
+          const stormActive = {storm_flag} || rainProb >= 55;
+          const cells = {cell_count};
+
+          ctx.clearRect(0, 0, w, h);
+          ctx.fillStyle = "#0F241C";
+          ctx.fillRect(0, 0, w, h);
+
+          ctx.strokeStyle = "rgba(143, 198, 168, 0.22)";
+          ctx.lineWidth = 1;
+          [0.35, 0.7, 1].forEach((s) => {{
+            ctx.beginPath();
+            ctx.arc(cx, cy, maxR * s, 0, Math.PI * 2);
+            ctx.stroke();
+          }});
+
+          ctx.beginPath();
+          ctx.moveTo(cx - maxR, cy);
+          ctx.lineTo(cx + maxR, cy);
+          ctx.moveTo(cx, cy - maxR);
+          ctx.lineTo(cx, cy + maxR);
+          ctx.stroke();
+
+          for (let i = 0; i < cells; i++) {{
+            const a = ({horizon_hr} * 0.22 + i * 1.9) % (Math.PI * 2);
+            const dist = maxR * (0.25 + ((i * 0.27) % 0.6));
+            const bx = cx + Math.cos(a) * dist;
+            const by = cy + Math.sin(a) * dist;
+            const br = (stormActive ? 18 : 11) + (i % 2) * 4;
+            const grad = ctx.createRadialGradient(bx, by, 2, bx, by, br);
+            if (stormActive) {{
+              grad.addColorStop(0, "rgba(235, 168, 52, 0.85)");
+              grad.addColorStop(1, "rgba(235, 168, 52, 0)");
+            }} else {{
+              grad.addColorStop(0, "rgba(92, 196, 146, 0.72)");
+              grad.addColorStop(1, "rgba(92, 196, 146, 0)");
+            }}
+            ctx.fillStyle = grad;
+            ctx.beginPath();
+            ctx.arc(bx, by, br, 0, Math.PI * 2);
+            ctx.fill();
+          }}
+
+          angle = (angle + 0.03) % (Math.PI * 2);
+          ctx.strokeStyle = "rgba(148, 224, 185, 0.85)";
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(cx + Math.cos(angle) * maxR, cy + Math.sin(angle) * maxR);
+          ctx.stroke();
+
+          if (w > 360) {{
+            const lx = Math.min(w - 195, cx + maxR + 24);
+            ctx.fillStyle = "#D8ECE0";
+            ctx.font = "600 12px 'JetBrains Mono', monospace";
+            ctx.fillText("STATION: {safe_city.upper()}", lx, 52);
+            ctx.font = "400 11px 'JetBrains Mono', monospace";
+            ctx.fillStyle = "#9AC2AC";
+            ctx.fillText("TEMP: {safe_temp}", lx, 78);
+            ctx.fillText("BARO: {press_val:.0f} hPa", lx, 100);
+            ctx.fillText("WIND: {wind_gust:.0f} km/h", lx, 122);
+            ctx.fillText("RAIN PROB: {int(slot_rain)}%", lx, 144);
+          }}
+
+          requestAnimationFrame(draw);
+        }}
+
+        window.addEventListener("resize", resize);
+        resize();
+        requestAnimationFrame(draw);
+      </script>
+    </body>
+    </html>
+    """
+    components.html(radar_html, height=228)
+
+
+def render_weather_zine_ui():
+    st.set_page_config(
+        page_title="SkyNotes · Storm & Sky Workbench",
+        page_icon="☁️",
+        layout="wide",
+    )
+    inject_cloud_zine_css()
+
+    if "query_input" not in st.session_state:
+        st.session_state.query_input = "Lahore"
+    if "last_report" not in st.session_state:
+        st.session_state.last_report = None
+    if "last_query" not in st.session_state:
+        st.session_state.last_query = ""
+    if "last_pdf_path" not in st.session_state:
+        st.session_state.last_pdf_path = None
+    if "last_run_time" not in st.session_state:
+        st.session_state.last_run_time = None
+    if "horizon_hour" not in st.session_state:
+        st.session_state.horizon_hour = 0
+    if "squall_boost" not in st.session_state:
+        st.session_state.squall_boost = 0
+
+    # Sidebar: Saved PDF Issues + Delete Option
+    with st.sidebar:
+        st.markdown("### 🗂️ Zine PDF Archive")
+        st.caption("Downloaded & saved weather issues")
+
+        pdf_files = sorted(
+            REPORTS_DIR.glob("*.pdf"),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        if not pdf_files:
+            st.info("No PDF bulletins yet. Run a city check to press your first issue.")
+        else:
+            for idx, pdf_file in enumerate(pdf_files[:10]):
+                created = datetime.fromtimestamp(pdf_file.stat().st_mtime).strftime(
+                    "%b %d · %I:%M %p"
+                )
+                size_kb = max(1, pdf_file.stat().st_size // 1024)
+                st.markdown(f"**{pdf_file.stem.replace('_', ' ')}**")
+                st.caption(f"{created} · {size_kb} KB")
+
+                col_dl, col_del = st.columns([1.45, 1.0])
+                with col_dl:
+                    with open(pdf_file, "rb") as f:
+                        st.download_button(
+                            label="Download",
+                            data=f.read(),
+                            file_name=pdf_file.name,
+                            mime="application/pdf",
+                            key=f"archive_dl_{idx}_{pdf_file.name}",
+                            use_container_width=True,
+                        )
+                with col_del:
+                    if st.button(
+                        "Delete",
+                        key=f"archive_del_{idx}_{pdf_file.name}",
+                        use_container_width=True,
+                    ):
+                        try:
+                            if pdf_file.exists():
+                                pdf_file.unlink()
+                            if st.session_state.last_pdf_path == str(pdf_file):
+                                st.session_state.last_pdf_path = None
+                            st.rerun()
+                        except Exception as del_err:
+                            st.error(f"Delete failed: {del_err}")
+                st.divider()
+
+    # 1. Top Masthead Card
+    with st.container(border=True):
+        st.markdown(
+            """
+            <div class="pin-kicker">LIVE ATMOSPHERIC RADAR &amp; 24H SIMULATION DESK</div>
+            <h1 class="zine-headline">SkyNotes <em>Storm &amp; Sky</em> Workbench</h1>
+            <p class="zine-deck">
+                Drag the 24-hour time scrubber or test a simulated storm cell directly on the live radar sweep before dispatching your PDF bulletin.
+            </p>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    # 1b. Separated Quick Field Picks Section
+    with st.container(border=True):
+        st.markdown(
+            "<div class='pin-kicker' style='margin-bottom:0.55rem;'>QUICK FIELD PICKS</div>",
+            unsafe_allow_html=True,
+        )
+        quick_cities = ["Lahore", "Islamabad", "Karachi", "Multan", "Rawalpindi"]
+        chip_cols = st.columns(len(quick_cities), gap="small")
+        for idx, city in enumerate(quick_cities):
+            with chip_cols[idx]:
+                is_selected = st.session_state.query_input.strip().lower() == city.lower()
+                if st.button(
+                    city,
+                    key=f"chip_{city}",
+                    type="primary" if is_selected else "secondary",
+                    use_container_width=True,
+                ):
+                    st.session_state.query_input = city
+                    st.session_state.squall_boost = 0
+                    st.rerun()
+
+    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if not api_key:
+        st.warning(
+            "`GOOGLE_API_KEY` is missing in `.env`. Add your Google AI Studio key and save `.env`."
+        )
+
+    # 2. City or Storm Scenario Query Bar (Horizontal Input + Button)
+    with st.form("weather_zine_form", clear_on_submit=False):
+        st.markdown(
+            "<div class='pin-kicker'>CITY OR STORM SCENARIO QUERY</div>",
+            unsafe_allow_html=True,
+        )
+        q_col, btn_col = st.columns([3.4, 1.15], gap="medium")
+        with q_col:
+            user_query = st.text_input(
+                "City or storm prediction query",
+                key="query_input",
+                label_visibility="collapsed",
+                placeholder="Enter city or storm forecast prompt...",
+            )
+        with btn_col:
+            submitted = st.form_submit_button(
+                "Dispatch Forecast & PDF", type="primary", use_container_width=True
+            )
+
+    if submitted:
+        cleaned = user_query.strip()
+        if not cleaned:
+            st.warning("Write a city name or weather question first.")
+        elif not api_key:
+            st.error("Cannot run without `GOOGLE_API_KEY` set in `.env`.")
+        else:
+            try:
+                agent = load_weather_deep_agent()
+                with st.status(
+                    "Reading live sky telemetry & drafting notes...", expanded=True
+                ) as status:
+                    st.write("Checking atmospheric readings & storm signals...")
+                    result = agent.invoke(
+                        {"messages": [{"role": "user", "content": cleaned}]}
+                    )
+                    status.update(
+                        label="Bulletin ready", state="complete", expanded=False
+                    )
+
+                report_text = extract_final_text(result)
+                latest_pdf = find_latest_pdf()
+
+                st.session_state.last_report = report_text
+                st.session_state.last_query = cleaned
+                st.session_state.last_pdf_path = (
+                    str(latest_pdf) if latest_pdf else None
+                )
+                st.session_state.last_run_time = datetime.now().strftime("%I:%M %p")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Could not complete forecast: {exc}")
+
+    # 3. Center 2-Column Workbench: Left Doppler Radar | Right Scrubber & Checklist
+    target_source = (
+        re.sub(r"[<>]", "", st.session_state.last_query)
+        if st.session_state.last_query
+        else (st.session_state.query_input or "Lahore")
+    )
+    pin_data = _fetch_pin_telemetry(target_source) if st.session_state.last_report else {}
+
+    temp_val = float(pin_data["temp"]) if pin_data.get("temp") is not None else 21.0
+    gust_val = float(pin_data.get("gusts") or 12)
+    press_val = float(pin_data.get("pressure") or 1015)
+    peak_rain = int(pin_data.get("peak_rain") or 15)
+    has_storm = bool(pin_data.get("has_storm")) or st.session_state.squall_boost > 0
+    city_label = re.sub(r"[<>]", "", str(pin_data.get("name") or _extract_city_name(target_source) or "Lahore"))
+
+    hourly_temps = pin_data.get("hourly_temps") or []
+    hourly_probs = pin_data.get("hourly_probs") or []
+
+    radar_col, ctrl_col = st.columns([1.45, 1.0], gap="medium")
+
+    with ctrl_col:
+        # Card A: 24-Hour Timeline Scrubber
+        with st.container(border=True):
+            top_l, top_r = st.columns([2.2, 1.0])
+            with top_l:
+                st.markdown(
+                    "<div class='pin-kicker'>24-HOUR TIMELINE SCRUBBER</div>",
+                    unsafe_allow_html=True,
+                )
+            with top_r:
+                hr_badge = (
+                    "+00h (Now)"
+                    if st.session_state.horizon_hour == 0
+                    else f"+{st.session_state.horizon_hour:02d}h"
+                )
+                st.markdown(
+                    f"<div style='text-align:right;'><span style='background:#E4EFE8; color:#265C44; font-family:JetBrains Mono,monospace; font-size:0.72rem; font-weight:600; padding:0.2rem 0.6rem; border-radius:999px;'>{hr_badge}</span></div>",
+                    unsafe_allow_html=True,
+                )
+
+            horizon_hr = st.slider(
+                "Forecast horizon (+hours)",
+                min_value=0,
+                max_value=24,
+                value=st.session_state.horizon_hour,
+                step=1,
+                label_visibility="collapsed",
+                key="horizon_hour_slider",
+            )
+            st.session_state.horizon_hour = horizon_hr
+
+            st.markdown(
+                "<div style='display:flex; justify-content:space-between; font-family:JetBrains Mono,monospace; font-size:0.7rem; color:#586960; margin-top:-0.35rem; margin-bottom:0.55rem;'><span>Now</span><span>+6h</span><span>+12h</span><span>+18h</span><span>+24h</span></div>",
+                unsafe_allow_html=True,
+            )
+
+            slot_temp = (
+                f"{float(hourly_temps[horizon_hr]):.1f}°C"
+                if horizon_hr < len(hourly_temps) and hourly_temps[horizon_hr] is not None
+                else f"{temp_val:.1f}°C"
+            )
+            base_slot_rain = (
+                int(hourly_probs[horizon_hr])
+                if horizon_hr < len(hourly_probs) and hourly_probs[horizon_hr] is not None
+                else peak_rain
+            )
+            slot_rain = min(98, base_slot_rain + st.session_state.squall_boost)
+
+            st.markdown(
+                f"<div style='display:flex; justify-content:space-between; font-family:JetBrains Mono,monospace; font-size:0.72rem; margin-bottom:0.25rem;'><span style='color:#586960;'>STORM INTENSITY AT SELECTED HOUR</span><span style='color:#265C44; font-weight:700;'>{slot_rain}%</span></div>",
+                unsafe_allow_html=True,
+            )
+            st.progress(min(max(slot_rain, 0), 100) / 100.0)
+            st.markdown(
+                f"<div class='pin-stat-sub'>At +{horizon_hr:02d}h in {city_label}, conditions read {slot_temp} and {press_val:.0f} hPa with {slot_rain}% rain chance.</div>",
+                unsafe_allow_html=True,
+            )
+
+        # Card B: Field Carry Checklist
+        with st.container(border=True):
+            st.markdown(
+                "<div class='pin-kicker'>FIELD CARRY CHECKLIST</div>",
+                unsafe_allow_html=True,
+            )
+            st.checkbox(
+                "Light wind/rain outer layer",
+                value=True,
+                key=f"carry_1_{city_label}",
+            )
+            st.checkbox(
+                "Compact umbrella for sudden showers",
+                value=slot_rain >= 35,
+                key=f"carry_2_{city_label}",
+            )
+            st.checkbox(
+                "Power bank & offline PDF bulletin",
+                value=False,
+                key=f"carry_3_{city_label}",
+            )
+
+    with radar_col:
+        with st.container(border=True):
+            radar_headline = (
+                "Elevated squall & rain band activity detected"
+                if slot_rain >= 55
+                else "Calm boundary layer · Sparse echo activity"
+            )
+            st.markdown(
+                f"""
+                <div class="pin-kicker">DOPPLER CELL &amp; WIND VECTOR RADAR · {city_label.upper()}</div>
+                <div style="font-family:'Fraunces',Georgia,serif; font-size:1.3rem; font-weight:700; color:#16221C; margin-bottom:0.45rem;">
+                    {radar_headline}
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            squall_btn_label = (
+                "⚡ Clear Test Squall Cell"
+                if st.session_state.squall_boost > 0
+                else "⚡ Inject Test Squall Cell"
+            )
+            if st.button(squall_btn_label, key="toggle_squall_btn"):
+                st.session_state.squall_boost = (
+                    0 if st.session_state.squall_boost > 0 else 48
+                )
+                st.rerun()
+
+            _render_live_radar_component(
+                city_label=city_label,
+                horizon_hr=horizon_hr,
+                slot_temp=slot_temp,
+                press_val=press_val,
+                wind_gust=gust_val,
+                slot_rain=slot_rain,
+                has_storm=has_storm,
+            )
+
+            cell_count = max(1, 2 + slot_rain // 28)
+            cell_desc = (
+                "strong convective cells"
+                if slot_rain >= 55
+                else "light/moderate cells"
+            )
+            st.markdown(
+                f"<div style='display:flex; justify-content:space-between; font-family:JetBrains Mono,monospace; font-size:0.72rem; color:#586960;'><span>Hour +{horizon_hr:02d}h · {slot_temp} · {press_val:.0f} hPa · Rain {slot_rain}%</span><span>Active echoes: {cell_count} {cell_desc}</span></div>",
+                unsafe_allow_html=True,
+            )
+
+    # 4. Bottom Bulletin Card (Always visible like the video preview, updates with Agent report)
+    with st.container(border=True):
+        updated_stamp = st.session_state.last_run_time or "Updated live"
+        st.markdown(
+            f"""
+            <div class="dispatch-banner">
+                <span class="live-dot-pill">● DISPATCH READY</span>
+                <span>{updated_stamp}</span>
+            </div>
+            <div style="font-family:'Fraunces',Georgia,serif; font-size:1.45rem; font-weight:700; color:#16221C; margin-bottom:0.45rem;">
+                {city_label} — 24-Hour Weather &amp; Storm Bulletin
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if st.session_state.last_report:
+            st.markdown(st.session_state.last_report)
+        else:
+            st.markdown(
+                f"Current scan for **{city_label}** at **+{horizon_hr:02d}h** shows **{slot_temp}**, surface pressure **{press_val:.0f} hPa**, winds near **{gust_val:.0f} km/h**, and **{slot_rain}%** storm/rain probability. Click **Dispatch Forecast & PDF** above to generate a full AI meteorological briefing and downloadable PDF."
+            )
+
+        pdf_path = (
+            Path(st.session_state.last_pdf_path)
+            if st.session_state.last_pdf_path
+            else find_latest_pdf()
+        )
+        if pdf_path and pdf_path.exists():
+            dl_col, del_col = st.columns([2.2, 1.0], gap="small")
+            with dl_col:
+                with open(pdf_file_path := pdf_path, "rb") as pdf_file:
+                    st.download_button(
+                        label=f"📄 Download PDF · {pdf_file_path.name}",
+                        data=pdf_file.read(),
+                        file_name=pdf_file_path.name,
+                        mime="application/pdf",
+                        type="primary",
+                        use_container_width=True,
+                    )
+            with del_col:
+                if st.button(
+                    "🗑️ Delete PDF",
+                    key=f"main_del_{pdf_path.name}",
+                    use_container_width=True,
+                ):
+                    try:
+                        pdf_path.unlink()
+                        st.session_state.last_pdf_path = None
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"Could not delete PDF: {err}")
+
+
+if __name__ == "__main__":
+    render_weather_zine_ui()

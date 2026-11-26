@@ -1,0 +1,7 @@
+streamlit>=1.36.0
+requests>=2.31.0
+python-dotenv>=1.0.1
+langchain-core>=0.3.0
+langchain-google-genai>=2.0.0
+deepagents>=0.1.0
+fpdf2>=2.7.9
