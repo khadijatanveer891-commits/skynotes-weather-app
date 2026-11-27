@@ -82,15 +82,48 @@ def _http_get_json(url: str, params: dict, attempts: int = 3) -> dict:
 
 
 def _extract_city_name(raw_query: str) -> str:
-    """Extract a clean city token from natural language weather prompts."""
+    """Extract a clean city/location phrase (preserving multi-word names like 'Naran Pakistan')."""
     cleaned = re.sub(
-        r"\b(check|live|weather|in|and|predict|any|storms?|or|rain|the|next|24|hours?|forecast|for)\b",
+        r"\b(check|live|weather|in|and|predict|any|storms?|or|rain|the|next|24|hours?|forecast|for|what|is|of|at)\b",
         " ",
         raw_query,
         flags=re.IGNORECASE,
     )
-    cleaned = re.sub(r"[^a-zA-Z\s-]", " ", cleaned).strip()
-    return cleaned.split()[0] if cleaned else raw_query.strip()
+    cleaned = re.sub(r"[^a-zA-Z\s,-]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,-")
+    return cleaned if cleaned else raw_query.strip()
+
+
+def _geocode_location(query: str) -> dict | None:
+    """Resolve a place via Open-Meteo geocoding with progressive fallbacks for multi-word names."""
+    extracted = _extract_city_name(query)
+    candidates = []
+    for item in (
+        extracted,
+        extracted.split(",")[0].strip(),
+        extracted.split()[0].strip() if extracted.split() else "",
+        query.strip(),
+    ):
+        if item and item not in candidates:
+            candidates.append(item)
+
+    for candidate in candidates:
+        geo_data = _http_get_json(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            {"name": candidate, "count": 5, "language": "en", "format": "json"},
+            attempts=2,
+        )
+        results = geo_data.get("results") or []
+        if results:
+            # Prefer a result matching any country/region word in the query (e.g. 'Pakistan')
+            query_tokens = {t.lower() for t in re.findall(r"[a-zA-Z]+", extracted)}
+            for r in results:
+                country = (r.get("country") or "").lower()
+                admin1 = (r.get("admin1") or "").lower()
+                if any(tok in country or tok in admin1 for tok in query_tokens if len(tok) > 2):
+                    return r
+            return results[0]
+    return None
 
 
 @tool
@@ -98,22 +131,10 @@ def get_live_weather_and_storm_telemetry(city: str) -> str:
     """Fetch live weather, wind, humidity, pressure, and 24-hour storm/rain probabilities for any city."""
     target_city = _extract_city_name(city)
     try:
-        geo_data = _http_get_json(
-            "https://geocoding-api.open-meteo.com/v1/search",
-            {"name": target_city, "count": 1, "language": "en", "format": "json"},
-        )
-        results = geo_data.get("results") or []
-        if not results and target_city != city.strip():
-            geo_data = _http_get_json(
-                "https://geocoding-api.open-meteo.com/v1/search",
-                {"name": city.strip(), "count": 1, "language": "en", "format": "json"},
-            )
-            results = geo_data.get("results") or []
-
-        if not results:
+        place = _geocode_location(city)
+        if not place:
             return f"Could not find location coordinates for '{city}'."
 
-        place = results[0]
         lat = place["latitude"]
         lon = place["longitude"]
         resolved_name = place.get("name", target_city)
@@ -423,15 +444,9 @@ def _fetch_pin_telemetry(city_name: str) -> dict:
     """Fetch lightweight live telemetry for barometric trend, 24h scrubber & storm index."""
     clean_city = _extract_city_name(city_name) or "Lahore"
     try:
-        geo = _http_get_json(
-            "https://geocoding-api.open-meteo.com/v1/search",
-            {"name": clean_city, "count": 1, "language": "en", "format": "json"},
-            attempts=2,
-        )
-        locs = geo.get("results") or []
-        if not locs:
+        loc = _geocode_location(clean_city)
+        if not loc:
             return {}
-        loc = locs[0]
         wx = _http_get_json(
             "https://api.open-meteo.com/v1/forecast",
             {
