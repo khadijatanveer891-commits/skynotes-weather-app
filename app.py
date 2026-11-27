@@ -513,11 +513,34 @@ def generate_fast_forecast_and_pdf(user_query: str) -> tuple[str, Path | None]:
 # =========================================================
 
 def extract_final_text(result) -> str:
-    """Safely extract readable markdown/text from LangChain/DeepAgent output."""
+    """Safely extract readable markdown/text from LangChain/DeepAgent output or AIMessage objects."""
     if result is None:
         return ""
     if isinstance(result, str):
         return result.strip()
+
+    # Handle LangChain AIMessage / BaseMessage objects where .content may be a str or list of blocks
+    content = getattr(result, "content", None)
+    if content is not None:
+        if isinstance(content, str) and content.strip():
+            return content.strip()
+        if isinstance(content, list):
+            parts = []
+            for block in content:
+                if isinstance(block, str):
+                    parts.append(block)
+                elif isinstance(block, dict):
+                    txt = block.get("text") or block.get("content") or ""
+                    if isinstance(txt, str) and txt.strip():
+                        parts.append(txt)
+                else:
+                    txt = getattr(block, "text", None)
+                    if isinstance(txt, str) and txt.strip():
+                        parts.append(txt)
+            joined = "\n".join(p.strip() for p in parts if p and p.strip())
+            if joined:
+                return joined
+
     if isinstance(result, dict):
         messages = result.get("messages")
         if isinstance(messages, list) and messages:
@@ -525,50 +548,27 @@ def extract_final_text(result) -> str:
                 role = getattr(msg, "type", None) or (
                     msg.get("role") if isinstance(msg, dict) else None
                 )
-                content = (
+                msg_content = (
                     getattr(msg, "content", None)
                     if not isinstance(msg, dict)
                     else msg.get("content")
                 )
-                if role in ("ai", "assistant", None) and content:
-                    if isinstance(content, str) and content.strip():
-                        return content.strip()
-                    if isinstance(content, list):
-                        parts = []
-                        for block in content:
-                            if isinstance(block, str):
-                                parts.append(block)
-                            elif isinstance(block, dict) and block.get("type") == "text":
-                                parts.append(block.get("text", ""))
-                        joined = "\n".join(p.strip() for p in parts if p and p.strip())
-                        if joined:
-                            return joined
+                if role in ("ai", "assistant", None) and msg_content:
+                    extracted = extract_final_text(msg_content)
+                    if extracted:
+                        return extracted
         for key in ("output", "final_response", "report", "text"):
             val = result.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()
-    return str(result).strip()
 
-
-def find_latest_pdf() -> Path | None:
-    pdfs = sorted(
-        REPORTS_DIR.glob("*.pdf"),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    return pdfs[0] if pdfs else None
-
-
-@st.cache_data(ttl=300, show_spinner=False)
-def _cached_llm_briefing(user_query: str, telemetry_report: str) -> str:
-    """Cache Gemini editorial formatting for 5 minutes so repeat lookups complete in <0.5s."""
-    city_title = _extract_city_name(user_query) or user_query.strip()
-    prompt = (
-        "You are SkyNotes' concise meteorological editor. Prioritize VERIFIED GOOGLE LIVE WEATHER figures "
-        "(temperature, humidity, wind, rain probability, condition) if present so numbers match Google Search exactly, "
-        "and supplement with pressure/storm details from the station telemetry below. Write a crisp 2-part bulletin:\n"
-        "Line 1: A short punchy newspaper headline (plain text, no markdown symbols).\n"
-        "Line 2+: A concise markdown summary (bullet points for Condition, Temperature, Humidity, Wind, Pressure, 24h Rain/Storm Risk, and a 2-sentence storm & week outlook).\n\n"
+    raw_str = str(result).strip()
+    # Strip trailing LangChain AIMessage metadata if ever serialized as string
+    marker = "' additional_kwargs={"
+    if raw_str.startswith("content=[{'type': 'text', 'text': '") and marker in raw_str:
+        inner = raw_str[len("content=[{'type': 'text', 'text': '") : raw_str.index(marker)]
+        return inner.encode("utf-8").decode("unicode_escape").strip()
+    return raw_str
         f"USER QUERY: {user_query}\n\n"
         f"LIVE TELEMETRY:\n{telemetry_report}"
     )
