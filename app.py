@@ -8,18 +8,18 @@ import requests
 import streamlit as st
 import streamlit.components.v1 as components
 from dotenv import load_dotenv
-from langchain_core.tools import tool
-from langchain_google_genai import ChatGoogleGenerativeAI
 from google import genai
 from google.genai import types
+from langchain_core.tools import tool
+from langchain_google_genai import ChatGoogleGenerativeAI
 
-# Load environment variables from .env
+# Load environment variables from .env (local) or Streamlit Secrets (cloud)
 load_dotenv(override=True)
 
 REPORTS_DIR = Path("generated_reports")
 REPORTS_DIR.mkdir(exist_ok=True)
 
-# Ensure Streamlit's root primaryColor is Matcha green (#265C44) instead of default red
+# Ensure Streamlit's root primaryColor is Matcha green (#265C44)
 STREAMLIT_DIR = Path(".streamlit")
 STREAMLIT_DIR.mkdir(exist_ok=True)
 CONFIG_TOML = STREAMLIT_DIR / "config.toml"
@@ -35,8 +35,29 @@ if not CONFIG_TOML.exists() or "#265C44" not in CONFIG_TOML.read_text(encoding="
     )
 
 
+def get_google_api_key() -> str:
+    """Read GOOGLE_API_KEY from environment or Streamlit Cloud secrets."""
+    env_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    try:
+        secret_key = str(st.secrets.get("GOOGLE_API_KEY", "")).strip()
+        if secret_key:
+            os.environ["GOOGLE_API_KEY"] = secret_key
+            return secret_key
+    except Exception:
+        pass
+    return ""
+
+
+def find_latest_pdf() -> Path | None:
+    """Return the most recently generated PDF in generated_reports/."""
+    pdfs = sorted(REPORTS_DIR.glob("*.pdf"), key=lambda p: p.stat().st_mtime, reverse=True)
+    return pdfs[0] if pdfs else None
+
+
 # =========================================================
-# 1. WEATHER & PDF TOOLS (FAST, RELIABLE, NO EXTRA API KEY)
+# 1. WEATHER & PDF TOOLS (FAST, ACCURATE, GROUNDED)
 # =========================================================
 
 WEATHER_CODE_MAP = {
@@ -87,7 +108,6 @@ WEATHER_ICON_MAP = {
     99: "⛈️",
 }
 
-# Exact high-altitude / valley coordinates where generic geocoders often fall back to low-elevation regional centroids
 KNOWN_VALLEY_COORDS = {
     "neelum": {"name": "Neelum Valley", "admin1": "Azad Kashmir", "country": "Pakistan", "latitude": 34.5985, "longitude": 73.9073},
     "neelam": {"name": "Neelum Valley", "admin1": "Azad Kashmir", "country": "Pakistan", "latitude": 34.5985, "longitude": 73.9073},
@@ -105,7 +125,7 @@ KNOWN_VALLEY_COORDS = {
 
 
 def _http_get_json(url: str, params: dict, attempts: int = 2) -> dict:
-    """Resilient HTTP GET helper with fast timeout to prevent slow hangs."""
+    """Fast HTTP GET helper with short timeout."""
     last_err = None
     headers = {
         "User-Agent": "SkyNotesWeatherZine/1.0 (Streamlit)",
@@ -123,7 +143,7 @@ def _http_get_json(url: str, params: dict, attempts: int = 2) -> dict:
 
 
 def _extract_city_name(raw_query: str) -> str:
-    """Extract a clean city/location phrase (preserving multi-word names like 'Naran Pakistan')."""
+    """Extract clean city/valley name while preserving multi-word names like 'Naran Pakistan'."""
     cleaned = re.sub(
         r"\b(check|live|weather|in|and|predict|any|storms?|or|rain|the|next|24|hours?|forecast|for|what|is|of|at)\b",
         " ",
@@ -136,7 +156,7 @@ def _extract_city_name(raw_query: str) -> str:
 
 
 def _geocode_location(query: str) -> dict | None:
-    """Resolve a place via known valley coordinates or Open-Meteo geocoding with progressive fallbacks."""
+    """Resolve location coordinates with known mountain valley overrides and progressive fallbacks."""
     extracted = _extract_city_name(query)
     lower_q = extracted.lower()
 
@@ -144,9 +164,8 @@ def _geocode_location(query: str) -> dict | None:
         if key in lower_q:
             return coords
 
-    candidates = []
-    # Strip generic geographic suffixes like 'valley' if full string fails
     no_valley = re.sub(r"\bvalley\b", "", extracted, flags=re.IGNORECASE).strip(" ,-")
+    candidates = []
     for item in (
         extracted,
         no_valley,
@@ -175,9 +194,10 @@ def _geocode_location(query: str) -> dict | None:
     return None
 
 
+@st.cache_data(ttl=300, show_spinner=False)
 def _fetch_google_live_weather(city_query: str) -> str:
-    """Use Gemini with live Google Search grounding to retrieve exact real-time weather matching Google Search."""
-    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    """Fetch verified real-time weather grounded with Google Search so numbers match Google Weather."""
+    api_key = get_google_api_key()
     if not api_key:
         return ""
     try:
@@ -186,7 +206,7 @@ def _fetch_google_live_weather(city_query: str) -> str:
             model="gemini-2.5-flash",
             contents=(
                 f"Search Google for the exact current live weather and 7-day forecast in '{city_query}' right now. "
-                "Report ONLY verified live weather data in this exact concise format:\n"
+                "Reply ONLY with verified live weather values in this exact compact format:\n"
                 "CURRENT CONDITION: <condition>\n"
                 "TEMPERATURE: <number> °C (Feels like <number> °C)\n"
                 "HUMIDITY: <number>%\n"
@@ -204,16 +224,16 @@ def _fetch_google_live_weather(city_query: str) -> str:
         return ""
 
 
-@tool
-def get_live_weather_and_storm_telemetry(city: str) -> str:
-    """Fetch live weather (grounded with Google Search + Open-Meteo), wind, humidity, pressure, and 7-day forecast."""
+@st.cache_data(ttl=300, show_spinner=False)
+def fetch_live_weather_telemetry_text(city: str) -> str:
+    """Cached telemetry collector combining Google Search grounding + Open-Meteo 7-day forecast."""
     target_city = _extract_city_name(city)
     google_live = _fetch_google_live_weather(target_city or city)
     try:
         place = _geocode_location(city)
         if not place:
             if google_live:
-                return f"LOCATION: {target_city}\nLIVE GOOGLE WEATHER DATA:\n{google_live}"
+                return f"LOCATION: {target_city}\nVERIFIED GOOGLE LIVE WEATHER:\n{google_live}"
             return f"Could not find location coordinates for '{city}'."
 
         lat = place["latitude"]
@@ -334,8 +354,14 @@ def get_live_weather_and_storm_telemetry(city: str) -> str:
         )
     except Exception as exc:
         if google_live:
-            return f"LOCATION: {target_city}\n{google_live}"
+            return f"LOCATION: {target_city}\nVERIFIED GOOGLE LIVE WEATHER:\n{google_live}"
         return f"Telemetry lookup failed for '{city}': {exc}"
+
+
+@tool
+def get_live_weather_and_storm_telemetry(city: str) -> str:
+    """Fetch live weather (grounded with Google Search + Open-Meteo), wind, humidity, pressure, and 7-day forecast."""
+    return fetch_live_weather_telemetry_text(city)
 
 
 def _write_minimal_fallback_pdf(pdf_path: Path, title: str, body: str) -> None:
@@ -390,7 +416,7 @@ def _write_minimal_fallback_pdf(pdf_path: Path, title: str, body: str) -> None:
 
 @tool
 def save_weather_bulletin_pdf(city_or_topic: str, headline: str, bulletin_body: str) -> str:
-    """Save a formatted news-feed weather & storm PDF bulletin into generated_reports/ and return its file path."""
+    """Save a formatted news-feed weather & storm PDF bulletin into generated_reports/."""
     safe_slug = (
         re.sub(r"[^a-zA-Z0-9]+", "_", city_or_topic.strip()).strip("_")
         or "Weather_Report"
@@ -452,74 +478,16 @@ def save_weather_bulletin_pdf(city_or_topic: str, headline: str, bulletin_body: 
 
 
 # =========================================================
-# 2. LANGCHAIN DEEP AGENT & SUBAGENTS (GEMINI)
-# =========================================================
-
-def _build_gemini_model() -> ChatGoogleGenerativeAI:
-    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
-    return ChatGoogleGenerativeAI(
-        model="gemini-3.1-flash-lite",
-        api_key=api_key,
-        vertexai=False,
-        temperature=0.2,
-        max_retries=1,
-        timeout=12,
-    )
-
-
-@st.cache_resource
-def load_fast_weather_llm():
-    return _build_gemini_model()
-
-
-def generate_fast_forecast_and_pdf(user_query: str) -> tuple[str, Path | None]:
-    """Fast 1-pass pipeline (~2-3s): fetch telemetry directly, draft concise briefing with Gemini, and press PDF."""
-    telemetry_report = get_live_weather_and_storm_telemetry.invoke({"city": user_query})
-    city_title = _extract_city_name(user_query) or user_query.strip()
-
-    prompt = (
-        "You are SkyNotes' concise meteorological editor. Using ONLY the live telemetry below, "
-        "write a crisp 2-part weather & storm bulletin:\n"
-        "Line 1: A short punchy newspaper headline (plain text, no markdown symbols).\n"
-        "Line 2+: A concise markdown summary (bullet points for Temperature, Wind, Pressure, 24h Peak Rain/Storm Risk, and a 2-sentence storm & field outlook).\n\n"
-        f"USER QUERY: {user_query}\n\n"
-        f"LIVE TELEMETRY:\n{telemetry_report}"
-    )
-
-    try:
-        llm = load_fast_weather_llm()
-        ai_msg = llm.invoke(prompt)
-        report_md = extract_final_text(ai_msg)
-    except Exception:
-        # Instant fallback if Gemini rate-limits or times out so UI never hangs
-        report_md = f"### {city_title} — Live Telemetry Bulletin\n\n```\n{telemetry_report}\n```"
-
-    lines = [ln.strip() for ln in report_md.splitlines() if ln.strip()]
-    headline = re.sub(r"[#*_`]+", "", lines[0]) if lines else f"{city_title} Weather & Storm Bulletin"
-    body = "\n".join(lines[1:]) if len(lines) > 1 else telemetry_report
-
-    save_weather_bulletin_pdf.invoke(
-        {
-            "city_or_topic": city_title,
-            "headline": headline,
-            "bulletin_body": f"{body}\n\n--- RAW TELEMETRY ---\n{telemetry_report}",
-        }
-    )
-    return report_md, find_latest_pdf()
-
-
-# =========================================================
-# 3. SKYNOTES CLOUD ZINE UI
+# 2. FAST GEMINI BRIEFING & RESPONSE PARSER
 # =========================================================
 
 def extract_final_text(result) -> str:
-    """Safely extract readable markdown/text from LangChain/DeepAgent output or AIMessage objects."""
+    """Safely extract clean readable text from LangChain AIMessage / content blocks without metadata."""
     if result is None:
         return ""
     if isinstance(result, str):
         return result.strip()
 
-    # Handle LangChain AIMessage / BaseMessage objects where .content may be a str or list of blocks
     content = getattr(result, "content", None)
     if content is not None:
         if isinstance(content, str) and content.strip():
@@ -563,12 +531,37 @@ def extract_final_text(result) -> str:
                 return val.strip()
 
     raw_str = str(result).strip()
-    # Strip trailing LangChain AIMessage metadata if ever serialized as string
     marker = "' additional_kwargs={"
     if raw_str.startswith("content=[{'type': 'text', 'text': '") and marker in raw_str:
         inner = raw_str[len("content=[{'type': 'text', 'text': '") : raw_str.index(marker)]
         return inner.encode("utf-8").decode("unicode_escape").strip()
     return raw_str
+
+
+@st.cache_resource
+def load_fast_weather_llm():
+    api_key = get_google_api_key()
+    return ChatGoogleGenerativeAI(
+        model="gemini-2.5-flash",
+        api_key=api_key,
+        vertexai=False,
+        temperature=0.1,
+        max_retries=1,
+        timeout=12,
+    )
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_llm_briefing(user_query: str, telemetry_report: str) -> str:
+    """Cache concise LLM weather bulletin for 5 minutes so repeated queries respond immediately."""
+    city_title = _extract_city_name(user_query) or user_query.strip()
+    prompt = (
+        "You are SkyNotes' meteorological editor. Prioritize 'VERIFIED GOOGLE LIVE WEATHER' numbers if present "
+        "so your temperature, condition, wind, humidity, and weekly outlook match Google Weather accurately.\n"
+        "Write a crisp 2-part weather & storm bulletin:\n"
+        "Line 1: A short punchy newspaper headline (plain text, no markdown symbols).\n"
+        "Line 2+: A clean markdown summary with bullet points for Current Condition, Temperature, Humidity, Wind, "
+        "Surface Pressure, 24h Peak Rain/Storm Risk, and a concise 2-sentence storm & weekly outlook.\n\n"
         f"USER QUERY: {user_query}\n\n"
         f"LIVE TELEMETRY:\n{telemetry_report}"
     )
@@ -581,8 +574,8 @@ def extract_final_text(result) -> str:
 
 
 def generate_fast_forecast_and_pdf(user_query: str) -> tuple[str, Path | None]:
-    """Fast 1-pass pipeline (~1-2s): fetch telemetry directly, draft concise briefing with Gemini, and press PDF."""
-    telemetry_report = get_live_weather_and_storm_telemetry.invoke({"city": user_query})
+    """Fast 1-pass pipeline: fetch grounded telemetry, format concise briefing, and save PDF."""
+    telemetry_report = fetch_live_weather_telemetry_text(user_query)
     city_title = _extract_city_name(user_query) or user_query.strip()
     report_md = _cached_llm_briefing(user_query, telemetry_report)
 
@@ -598,9 +591,15 @@ def generate_fast_forecast_and_pdf(user_query: str) -> tuple[str, Path | None]:
         }
     )
     return report_md, find_latest_pdf()
+
+
+# =========================================================
+# 3. SKYNOTES CLOUD ZINE UI (MATCHA THEME + 7-DAY FORECAST)
+# =========================================================
+
 @st.cache_data(ttl=300, show_spinner=False)
 def _fetch_pin_telemetry(city_name: str) -> dict:
-    """Fetch lightweight live telemetry for barometric trend, 24h scrubber, storm index & 7-day forecast."""
+    """Fetch live hourly & 7-day forecast telemetry for radar, 24h scrubber, and weekly cards."""
     clean_city = _extract_city_name(city_name) or "Lahore"
     try:
         loc = _geocode_location(clean_city)
@@ -787,7 +786,6 @@ def inject_cloud_zine_css():
             font-weight: 600;
         }
 
-        /* Clean white rounded containers matching the video workbench cards */
         div[data-testid="stVerticalBlockBorderWrapper"] {
             background-color: #FFFFFF !important;
             border: 1px solid #D7E3DC !important;
@@ -828,7 +826,6 @@ def inject_cloud_zine_css():
             border-radius: 999px !important;
             padding: 0.58rem 1.4rem !important;
             font-weight: 600 !important;
-            transition: transform 0.15s ease, background-color 0.15s ease !important;
         }
 
         div[data-testid="stFormSubmitButton"] button:hover,
@@ -838,7 +835,6 @@ def inject_cloud_zine_css():
             background: #1C4633 !important;
             border-color: #1C4633 !important;
             color: #FFFFFF !important;
-            transform: translateY(-1px);
         }
 
         div[data-testid="stDownloadButton"] button,
@@ -857,7 +853,6 @@ def inject_cloud_zine_css():
             background-color: var(--zine-tint) !important;
         }
 
-        /* Force green (#265C44) across Streamlit slider, progress bar & checkbox */
         div[data-testid="stSlider"] [role="slider"] {
             background-color: #265C44 !important;
             border-color: #265C44 !important;
@@ -866,38 +861,12 @@ def inject_cloud_zine_css():
             color: #265C44 !important;
             font-weight: 700 !important;
         }
-        /* BaseWeb slider active track & tick/bar styling */
-        div[data-testid="stSlider"] [data-baseweb="slider"] > div > div > div:first-child,
-        div[data-testid="stSlider"] [data-baseweb="slider"] div[style*="background"] {
-            background-color: #265C44 !important;
-        }
-        div[data-testid="stSlider"] [data-baseweb="slider"] div[role="slider"] {
-            background-color: #265C44 !important;
-            box-shadow: 0 0 0 4px rgba(38, 92, 68, 0.2) !important;
-        }
-
         div[data-testid="stProgress"] div[role="progressbar"] > div > div,
         div[data-testid="stProgress"] div[role="progressbar"] > div {
             background-color: #265C44 !important;
         }
-
-        /* Checkbox outer box & checked state in matcha green */
         div[data-testid="stCheckbox"] input {
             accent-color: #265C44 !important;
-        }
-        div[data-testid="stCheckbox"] label > span:first-child,
-        div[data-testid="stCheckbox"] [data-baseweb="checkbox"] > div:first-child {
-            border-color: #265C44 !important;
-        }
-        div[data-testid="stCheckbox"] input:checked + span,
-        div[data-testid="stCheckbox"] [data-baseweb="checkbox"] > div:first-child:has(svg),
-        div[data-testid="stCheckbox"] [data-baseweb="checkbox"] [aria-checked="true"] {
-            background-color: #265C44 !important;
-            border-color: #265C44 !important;
-        }
-        div[data-testid="stCheckbox"] svg {
-            color: #FFFFFF !important;
-            fill: #FFFFFF !important;
         }
         </style>
         """,
@@ -914,7 +883,6 @@ def inject_cloud_zine_css():
             const doc = window.parent ? window.parent.document : document;
             if (!doc) return;
 
-            // 1. Style BaseWeb slider active fill bar & thumb
             doc.querySelectorAll('[data-testid="stSlider"]').forEach((sliderRoot) => {
               const thumb = sliderRoot.querySelector('[role="slider"]');
               if (thumb) {
@@ -922,25 +890,6 @@ def inject_cloud_zine_css():
                 thumb.style.setProperty("border-color", MATCHA, "important");
                 thumb.style.setProperty("box-shadow", `0 0 0 4px ${MATCHA_GLOW}`, "important");
               }
-
-              // BaseWeb renders the filled portion of the track as a sibling/child bar with inline red/pink background
-              sliderRoot.querySelectorAll('div[data-baseweb="slider"] div').forEach((el) => {
-                if (el === thumb || el.contains(thumb)) return;
-                const bg = (el.style && el.style.backgroundColor) || "";
-                const h = el.getBoundingClientRect ? el.getBoundingClientRect().height : 0;
-                if (
-                  (h > 0 && h <= 10) ||
-                  bg.includes("255, 75, 75") ||
-                  bg.includes("rgb(255") ||
-                  bg.includes("red")
-                ) {
-                  if (bg.includes("255, 75, 75") || bg.includes("red") || el.getAttribute("role") === "slider") {
-                    el.style.setProperty("background-color", MATCHA, "important");
-                  }
-                }
-              });
-
-              // Also check the track bar immediately preceding/wrapping the active fill
               const trackContainer = sliderRoot.querySelector('[data-baseweb="slider"] > div > div');
               if (trackContainer) {
                 Array.from(trackContainer.children).forEach((child) => {
@@ -952,7 +901,6 @@ def inject_cloud_zine_css():
               }
             });
 
-            // 2. Style checked BaseWeb / Streamlit checkboxes
             doc.querySelectorAll('[data-testid="stCheckbox"]').forEach((cbRoot) => {
               const input = cbRoot.querySelector('input[type="checkbox"]');
               const isChecked = input ? input.checked : false;
@@ -961,11 +909,7 @@ def inject_cloud_zine_css():
                 cbRoot.querySelector('label > span:first-child');
               if (box) {
                 box.style.setProperty("border-color", MATCHA, "important");
-                if (isChecked) {
-                  box.style.setProperty("background-color", MATCHA, "important");
-                } else {
-                  box.style.setProperty("background-color", "#FFFFFF", "important");
-                }
+                box.style.setProperty("background-color", isChecked ? MATCHA : "#FFFFFF", "important");
               }
             });
           }
@@ -994,7 +938,7 @@ def _render_live_radar_component(
     slot_rain: int,
     has_storm: bool,
 ) -> None:
-    """Render an interactive animated Doppler radar canvas matching the workbench preview."""
+    """Render an interactive animated Doppler radar canvas."""
     safe_city = re.sub(r"[^a-zA-Z0-9\s-]", "", city_label).strip() or "Lahore"
     safe_temp = re.sub(r"[^0-9.\-°C]", "", slot_temp).strip() or "22.0°C"
     storm_flag = "true" if has_storm else "false"
@@ -1141,7 +1085,6 @@ def render_weather_zine_ui():
     if "squall_boost" not in st.session_state:
         st.session_state.squall_boost = 0
 
-    # Sidebar: Saved PDF Issues + Delete Option
     with st.sidebar:
         st.markdown("### 🗂️ Zine PDF Archive")
         st.caption("Downloaded & saved weather issues")
@@ -1202,7 +1145,7 @@ def render_weather_zine_ui():
             unsafe_allow_html=True,
         )
 
-    # 1b. Separated Quick Field Picks Section
+    # 1b. Quick Field Picks Section
     with st.container(border=True):
         st.markdown(
             "<div class='pin-kicker' style='margin-bottom:0.55rem;'>QUICK FIELD PICKS</div>",
@@ -1223,13 +1166,13 @@ def render_weather_zine_ui():
                     st.session_state.squall_boost = 0
                     st.rerun()
 
-    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    api_key = get_google_api_key()
     if not api_key:
         st.warning(
-            "`GOOGLE_API_KEY` is missing in `.env`. Add your Google AI Studio key and save `.env`."
+            "`GOOGLE_API_KEY` is missing. Add it in Streamlit Cloud **Manage app → Settings → Secrets** (`GOOGLE_API_KEY = \"...\"`)."
         )
 
-    # 2. City or Storm Scenario Query Bar (Horizontal Input + Button)
+    # 2. City or Storm Scenario Query Bar
     with st.form("weather_zine_form", clear_on_submit=False):
         st.markdown(
             "<div class='pin-kicker'>CITY OR STORM SCENARIO QUERY</div>",
@@ -1241,7 +1184,7 @@ def render_weather_zine_ui():
                 "City or storm prediction query",
                 key="query_input",
                 label_visibility="collapsed",
-                placeholder="Enter city or storm forecast prompt...",
+                placeholder="Enter city or valley (e.g., Lahore, Naran, Neelum Valley, Hunza)...",
             )
         with btn_col:
             submitted = st.form_submit_button(
@@ -1253,13 +1196,13 @@ def render_weather_zine_ui():
         if not cleaned:
             st.warning("Write a city name or weather question first.")
         elif not api_key:
-            st.error("Cannot run without `GOOGLE_API_KEY` set in `.env`.")
+            st.error("Cannot run without `GOOGLE_API_KEY` configured in Secrets or `.env`.")
         else:
             try:
                 with st.status(
-                    "Reading live sky telemetry & drafting notes...", expanded=True
+                    "Reading live Google Weather & sky telemetry...", expanded=True
                 ) as status:
-                    st.write("Fetching atmospheric readings & pressing PDF...")
+                    st.write("Fetching live conditions, 7-day forecast & pressing PDF...")
                     report_text, latest_pdf = generate_fast_forecast_and_pdf(cleaned)
                     status.update(
                         label="Bulletin ready", state="complete", expanded=False
@@ -1288,7 +1231,11 @@ def render_weather_zine_ui():
     press_val = float(pin_data.get("pressure") or 1015)
     peak_rain = int(pin_data.get("peak_rain") or 15)
     has_storm = bool(pin_data.get("has_storm")) or st.session_state.squall_boost > 0
-    city_label = re.sub(r"[<>]", "", str(pin_data.get("name") or _extract_city_name(target_source) or "Lahore"))
+    city_label = re.sub(
+        r"[<>]",
+        "",
+        str(pin_data.get("name") or _extract_city_name(target_source) or "Lahore"),
+    )
 
     hourly_temps = pin_data.get("hourly_temps") or []
     hourly_probs = pin_data.get("hourly_probs") or []
@@ -1296,7 +1243,6 @@ def render_weather_zine_ui():
     radar_col, ctrl_col = st.columns([1.45, 1.0], gap="medium")
 
     with ctrl_col:
-        # Card A: 24-Hour Timeline Scrubber
         with st.container(border=True):
             top_l, top_r = st.columns([2.2, 1.0])
             with top_l:
@@ -1353,7 +1299,6 @@ def render_weather_zine_ui():
                 unsafe_allow_html=True,
             )
 
-        # Card B: Field Carry Checklist
         with st.container(border=True):
             st.markdown(
                 "<div class='pin-kicker'>FIELD CARRY CHECKLIST</div>",
@@ -1468,7 +1413,7 @@ def render_weather_zine_ui():
         else:
             st.caption("Loading 7-day forecast cards...")
 
-    # 4. Bottom Bulletin Card (Always visible like the video preview, updates with Agent report)
+    # 4. Bottom Bulletin Card
     with st.container(border=True):
         updated_stamp = st.session_state.last_run_time or "Updated live"
         st.markdown(
@@ -1499,11 +1444,11 @@ def render_weather_zine_ui():
         if pdf_path and pdf_path.exists():
             dl_col, del_col = st.columns([2.2, 1.0], gap="small")
             with dl_col:
-                with open(pdf_file_path := pdf_path, "rb") as pdf_file:
+                with open(pdf_path, "rb") as pdf_file:
                     st.download_button(
-                        label=f"📄 Download PDF · {pdf_file_path.name}",
+                        label=f"📄 Download PDF · {pdf_path.name}",
                         data=pdf_file.read(),
-                        file_name=pdf_file_path.name,
+                        file_name=pdf_path.name,
                         mime="application/pdf",
                         type="primary",
                         use_container_width=True,
