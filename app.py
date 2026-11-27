@@ -10,7 +10,6 @@ import streamlit.components.v1 as components
 from dotenv import load_dotenv
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
-from deepagents import create_deep_agent
 
 # Load environment variables from .env
 load_dotenv(override=True)
@@ -62,9 +61,49 @@ WEATHER_CODE_MAP = {
     99: "Thunderstorm with heavy hail",
 }
 
+WEATHER_ICON_MAP = {
+    0: "☀️",
+    1: "🌤️",
+    2: "⛅",
+    3: "☁️",
+    45: "🌫️",
+    48: "🌫️",
+    51: "🌦️",
+    53: "🌦️",
+    55: "🌧️",
+    61: "🌧️",
+    63: "🌧️",
+    65: "🌧️",
+    71: "🌨️",
+    73: "🌨️",
+    75: "❄️",
+    80: "🌦️",
+    81: "🌧️",
+    82: "⛈️",
+    95: "⛈️",
+    96: "⛈️",
+    99: "⛈️",
+}
 
-def _http_get_json(url: str, params: dict, attempts: int = 3) -> dict:
-    """Resilient HTTP GET helper to prevent connection abort / transient socket errors."""
+# Exact high-altitude / valley coordinates where generic geocoders often fall back to low-elevation regional centroids
+KNOWN_VALLEY_COORDS = {
+    "neelum": {"name": "Neelum Valley", "admin1": "Azad Kashmir", "country": "Pakistan", "latitude": 34.5985, "longitude": 73.9073},
+    "neelam": {"name": "Neelum Valley", "admin1": "Azad Kashmir", "country": "Pakistan", "latitude": 34.5985, "longitude": 73.9073},
+    "naran": {"name": "Naran", "admin1": "Khyber Pakhtunkhwa", "country": "Pakistan", "latitude": 34.9093, "longitude": 73.6507},
+    "kaghan": {"name": "Kaghan Valley", "admin1": "Khyber Pakhtunkhwa", "country": "Pakistan", "latitude": 34.7786, "longitude": 73.5269},
+    "hunza": {"name": "Hunza Valley", "admin1": "Gilgit-Baltistan", "country": "Pakistan", "latitude": 36.3167, "longitude": 74.6500},
+    "skardu": {"name": "Skardu", "admin1": "Gilgit-Baltistan", "country": "Pakistan", "latitude": 35.2971, "longitude": 75.6333},
+    "swat": {"name": "Swat Valley", "admin1": "Khyber Pakhtunkhwa", "country": "Pakistan", "latitude": 35.2227, "longitude": 72.4258},
+    "kalam": {"name": "Kalam", "admin1": "Khyber Pakhtunkhwa", "country": "Pakistan", "latitude": 35.4902, "longitude": 72.5796},
+    "murree": {"name": "Murree", "admin1": "Punjab", "country": "Pakistan", "latitude": 33.9070, "longitude": 73.3943},
+    "gilgit": {"name": "Gilgit", "admin1": "Gilgit-Baltistan", "country": "Pakistan", "latitude": 35.9208, "longitude": 74.3089},
+    "chitral": {"name": "Chitral", "admin1": "Khyber Pakhtunkhwa", "country": "Pakistan", "latitude": 35.8518, "longitude": 71.7864},
+    "fairy meadows": {"name": "Fairy Meadows", "admin1": "Gilgit-Baltistan", "country": "Pakistan", "latitude": 35.3875, "longitude": 74.5789},
+}
+
+
+def _http_get_json(url: str, params: dict, attempts: int = 2) -> dict:
+    """Resilient HTTP GET helper with fast timeout to prevent slow hangs."""
     last_err = None
     headers = {
         "User-Agent": "SkyNotesWeatherZine/1.0 (Streamlit)",
@@ -73,7 +112,7 @@ def _http_get_json(url: str, params: dict, attempts: int = 3) -> dict:
     for _ in range(attempts):
         try:
             with requests.Session() as session:
-                resp = session.get(url, params=params, headers=headers, timeout=10)
+                resp = session.get(url, params=params, headers=headers, timeout=5)
                 resp.raise_for_status()
                 return resp.json()
         except Exception as exc:
@@ -95,13 +134,22 @@ def _extract_city_name(raw_query: str) -> str:
 
 
 def _geocode_location(query: str) -> dict | None:
-    """Resolve a place via Open-Meteo geocoding with progressive fallbacks for multi-word names."""
+    """Resolve a place via known valley coordinates or Open-Meteo geocoding with progressive fallbacks."""
     extracted = _extract_city_name(query)
+    lower_q = extracted.lower()
+
+    for key, coords in KNOWN_VALLEY_COORDS.items():
+        if key in lower_q:
+            return coords
+
     candidates = []
+    # Strip generic geographic suffixes like 'valley' if full string fails
+    no_valley = re.sub(r"\bvalley\b", "", extracted, flags=re.IGNORECASE).strip(" ,-")
     for item in (
         extracted,
+        no_valley,
         extracted.split(",")[0].strip(),
-        extracted.split()[0].strip() if extracted.split() else "",
+        no_valley.split()[0].strip() if no_valley.split() else "",
         query.strip(),
     ):
         if item and item not in candidates:
@@ -115,7 +163,6 @@ def _geocode_location(query: str) -> dict | None:
         )
         results = geo_data.get("results") or []
         if results:
-            # Prefer a result matching any country/region word in the query (e.g. 'Pakistan')
             query_tokens = {t.lower() for t in re.findall(r"[a-zA-Z]+", extracted)}
             for r in results:
                 country = (r.get("country") or "").lower()
@@ -128,7 +175,7 @@ def _geocode_location(query: str) -> dict | None:
 
 @tool
 def get_live_weather_and_storm_telemetry(city: str) -> str:
-    """Fetch live weather, wind, humidity, pressure, and 24-hour storm/rain probabilities for any city."""
+    """Fetch live weather, wind, humidity, pressure, 24h storm probabilities, and 7-day forecast for any city."""
     target_city = _extract_city_name(city)
     try:
         place = _geocode_location(city)
@@ -155,7 +202,11 @@ def get_live_weather_and_storm_telemetry(city: str) -> str:
                     "temperature_2m,precipitation_probability,precipitation,"
                     "weather_code,wind_gusts_10m"
                 ),
-                "forecast_days": 2,
+                "daily": (
+                    "weather_code,temperature_2m_max,temperature_2m_min,"
+                    "precipitation_probability_max,wind_speed_10m_max"
+                ),
+                "forecast_days": 7,
                 "timezone": "auto",
             },
         )
@@ -197,12 +248,34 @@ def get_live_weather_and_storm_telemetry(city: str) -> str:
         else:
             storm_risk = "LOW STORM RISK (STABLE CONDITIONS)"
 
+        daily = wx.get("daily", {})
+        d_dates = daily.get("time", [])[:7]
+        d_codes = daily.get("weather_code", [])[:7]
+        d_max = daily.get("temperature_2m_max", [])[:7]
+        d_min = daily.get("temperature_2m_min", [])[:7]
+        d_rain = daily.get("precipitation_probability_max", [])[:7]
+        d_wind = daily.get("wind_speed_10m_max", [])[:7]
+
+        week_lines = []
+        for dt_str, dc, tmax, tmin, drain, dwind in zip(
+            d_dates, d_codes, d_max, d_min, d_rain, d_wind
+        ):
+            try:
+                day_lbl = datetime.strptime(dt_str, "%Y-%m-%d").strftime("%a %b %d")
+            except Exception:
+                day_lbl = dt_str
+            cond_lbl = WEATHER_CODE_MAP.get(dc, "Clear")
+            week_lines.append(
+                f"- {day_lbl}: {cond_lbl} | High {tmax}°C / Low {tmin}°C | Rain {drain or 0}% | Wind {dwind or 0} km/h"
+            )
+
         location_label = ", ".join(part for part in [resolved_name, admin1, country] if part)
         storm_breakdown = (
             "\n".join(storm_hours[:6])
             if storm_hours
             else "- No significant rain or storm spikes in the next 24 hours."
         )
+        week_breakdown = "\n".join(week_lines) if week_lines else "- 7-day data unavailable."
 
         return (
             f"LOCATION: {location_label} ({lat:.2f}, {lon:.2f})\n"
@@ -215,7 +288,8 @@ def get_live_weather_and_storm_telemetry(city: str) -> str:
             f"24H PEAK RAIN PROBABILITY: {max_rain_prob}%\n"
             f"24H PEAK WIND GUSTS: {max_gust} km/h\n"
             f"STORM ASSESSMENT: {storm_risk}\n"
-            f"NOTABLE 24H WINDOWS:\n{storm_breakdown}"
+            f"NOTABLE 24H WINDOWS:\n{storm_breakdown}\n"
+            f"7-DAY UPCOMING FORECAST:\n{week_breakdown}"
         )
     except Exception as exc:
         return f"Telemetry lookup failed for '{city}': {exc}"
@@ -345,47 +419,50 @@ def _build_gemini_model() -> ChatGoogleGenerativeAI:
         api_key=api_key,
         vertexai=False,
         temperature=0.2,
-        max_retries=3,
-        timeout=35,
+        max_retries=1,
+        timeout=12,
     )
-
-
-SUPERVISOR_PROMPT = """You are the fast Lead Weather & Storm Desk Editor for SkyNotes.
-When a user asks about weather, rain, or storm forecasts for a city:
-1. Delegate once to `live-weather-meteorologist` to get live telemetry.
-2. Delegate once to `news-feed-pdf-editor` to save the PDF bulletin via `save_weather_bulletin_pdf`.
-3. Immediately return a concise, crisp markdown summary with key metrics, storm outlook, and PDF filename. Do not over-elaborate."""
 
 
 @st.cache_resource
-def load_weather_deep_agent():
-    llm = _build_gemini_model()
+def load_fast_weather_llm():
+    return _build_gemini_model()
 
-    meteorologist_subagent = {
-        "name": "live-weather-meteorologist",
-        "description": "Fetches live weather telemetry, wind gusts, pressure, and 24-hour storm probabilities for a city.",
-        "system_prompt": (
-            "Call `get_live_weather_and_storm_telemetry` once for the city and return exact figures concisely."
-        ),
-        "tools": [get_live_weather_and_storm_telemetry],
-        "model": llm,
-    }
 
-    news_editor_subagent = {
-        "name": "news-feed-pdf-editor",
-        "description": "Formats meteorological findings into a clean editorial news bulletin and saves it as a PDF file.",
-        "system_prompt": (
-            "Write a short, clear weather & storm bulletin and call `save_weather_bulletin_pdf` once."
-        ),
-        "tools": [save_weather_bulletin_pdf],
-        "model": llm,
-    }
+def generate_fast_forecast_and_pdf(user_query: str) -> tuple[str, Path | None]:
+    """Fast 1-pass pipeline (~2-3s): fetch telemetry directly, draft concise briefing with Gemini, and press PDF."""
+    telemetry_report = get_live_weather_and_storm_telemetry.invoke({"city": user_query})
+    city_title = _extract_city_name(user_query) or user_query.strip()
 
-    return create_deep_agent(
-        model=llm,
-        system_prompt=SUPERVISOR_PROMPT,
-        subagents=[meteorologist_subagent, news_editor_subagent],
+    prompt = (
+        "You are SkyNotes' concise meteorological editor. Using ONLY the live telemetry below, "
+        "write a crisp 2-part weather & storm bulletin:\n"
+        "Line 1: A short punchy newspaper headline (plain text, no markdown symbols).\n"
+        "Line 2+: A concise markdown summary (bullet points for Temperature, Wind, Pressure, 24h Peak Rain/Storm Risk, and a 2-sentence storm & field outlook).\n\n"
+        f"USER QUERY: {user_query}\n\n"
+        f"LIVE TELEMETRY:\n{telemetry_report}"
     )
+
+    try:
+        llm = load_fast_weather_llm()
+        ai_msg = llm.invoke(prompt)
+        report_md = extract_final_text(ai_msg)
+    except Exception:
+        # Instant fallback if Gemini rate-limits or times out so UI never hangs
+        report_md = f"### {city_title} — Live Telemetry Bulletin\n\n```\n{telemetry_report}\n```"
+
+    lines = [ln.strip() for ln in report_md.splitlines() if ln.strip()]
+    headline = re.sub(r"[#*_`]+", "", lines[0]) if lines else f"{city_title} Weather & Storm Bulletin"
+    body = "\n".join(lines[1:]) if len(lines) > 1 else telemetry_report
+
+    save_weather_bulletin_pdf.invoke(
+        {
+            "city_or_topic": city_title,
+            "headline": headline,
+            "bulletin_body": f"{body}\n\n--- RAW TELEMETRY ---\n{telemetry_report}",
+        }
+    )
+    return report_md, find_latest_pdf()
 
 
 # =========================================================
@@ -440,8 +517,46 @@ def find_latest_pdf() -> Path | None:
 
 
 @st.cache_data(ttl=300, show_spinner=False)
+def _cached_llm_briefing(user_query: str, telemetry_report: str) -> str:
+    """Cache Gemini editorial formatting for 5 minutes so repeat lookups complete in <0.5s."""
+    city_title = _extract_city_name(user_query) or user_query.strip()
+    prompt = (
+        "You are SkyNotes' concise meteorological editor. Using ONLY the live telemetry below, "
+        "write a crisp 2-part weather & storm bulletin:\n"
+        "Line 1: A short punchy newspaper headline (plain text, no markdown symbols).\n"
+        "Line 2+: A concise markdown summary (bullet points for Temperature, Humidity, Wind, Pressure, 24h Peak Rain/Storm Risk, and a 2-sentence storm & week outlook).\n\n"
+        f"USER QUERY: {user_query}\n\n"
+        f"LIVE TELEMETRY:\n{telemetry_report}"
+    )
+    try:
+        llm = load_fast_weather_llm()
+        ai_msg = llm.invoke(prompt)
+        return extract_final_text(ai_msg)
+    except Exception:
+        return f"### {city_title} — Live Telemetry Bulletin\n\n```\n{telemetry_report}\n```"
+
+
+def generate_fast_forecast_and_pdf(user_query: str) -> tuple[str, Path | None]:
+    """Fast 1-pass pipeline (~1-2s): fetch telemetry directly, draft concise briefing with Gemini, and press PDF."""
+    telemetry_report = get_live_weather_and_storm_telemetry.invoke({"city": user_query})
+    city_title = _extract_city_name(user_query) or user_query.strip()
+    report_md = _cached_llm_briefing(user_query, telemetry_report)
+
+    lines = [ln.strip() for ln in report_md.splitlines() if ln.strip()]
+    headline = re.sub(r"[#*_`]+", "", lines[0]) if lines else f"{city_title} Weather & Storm Bulletin"
+    body = "\n".join(lines[1:]) if len(lines) > 1 else telemetry_report
+
+    save_weather_bulletin_pdf.invoke(
+        {
+            "city_or_topic": city_title,
+            "headline": headline,
+            "bulletin_body": f"{body}\n\n--- 7-DAY & RAW TELEMETRY ---\n{telemetry_report}",
+        }
+    )
+    return report_md, find_latest_pdf()
+@st.cache_data(ttl=300, show_spinner=False)
 def _fetch_pin_telemetry(city_name: str) -> dict:
-    """Fetch lightweight live telemetry for barometric trend, 24h scrubber & storm index."""
+    """Fetch lightweight live telemetry for barometric trend, 24h scrubber, storm index & 7-day forecast."""
     clean_city = _extract_city_name(city_name) or "Lahore"
     try:
         loc = _geocode_location(clean_city)
@@ -457,19 +572,55 @@ def _fetch_pin_telemetry(city_name: str) -> dict:
                     "surface_pressure,weather_code"
                 ),
                 "hourly": "temperature_2m,precipitation_probability,weather_code",
-                "forecast_days": 2,
+                "daily": (
+                    "weather_code,temperature_2m_max,temperature_2m_min,"
+                    "precipitation_probability_max,wind_speed_10m_max"
+                ),
+                "forecast_days": 7,
                 "timezone": "auto",
             },
             attempts=2,
         )
         curr = wx.get("current", {})
         hourly = wx.get("hourly", {}) or {}
+        daily = wx.get("daily", {}) or {}
         temps = (hourly.get("temperature_2m") or [])[:25]
         probs = (hourly.get("precipitation_probability") or [])[:25]
         codes = (hourly.get("weather_code") or [])[:24]
 
         peak_rain = max([p for p in probs[:24] if p is not None], default=0)
         has_storm = any(c in (95, 96, 99) for c in codes if c is not None)
+
+        weekly_days = []
+        d_dates = (daily.get("time") or [])[:7]
+        d_codes = (daily.get("weather_code") or [])[:7]
+        d_max = (daily.get("temperature_2m_max") or [])[:7]
+        d_min = (daily.get("temperature_2m_min") or [])[:7]
+        d_rain = (daily.get("precipitation_probability_max") or [])[:7]
+        d_wind = (daily.get("wind_speed_10m_max") or [])[:7]
+
+        for idx, (dt_str, dc, tmax, tmin, drain, dwind) in enumerate(
+            zip(d_dates, d_codes, d_max, d_min, d_rain, d_wind)
+        ):
+            try:
+                dt_obj = datetime.strptime(dt_str, "%Y-%m-%d")
+                day_name = "Today" if idx == 0 else dt_obj.strftime("%a")
+                date_short = dt_obj.strftime("%b %d")
+            except Exception:
+                day_name = dt_str
+                date_short = ""
+            weekly_days.append(
+                {
+                    "day": day_name,
+                    "date": date_short,
+                    "icon": WEATHER_ICON_MAP.get(dc, "🌤️"),
+                    "condition": WEATHER_CODE_MAP.get(dc, "Clear"),
+                    "max": round(float(tmax), 1) if tmax is not None else 0,
+                    "min": round(float(tmin), 1) if tmin is not None else 0,
+                    "rain": int(drain) if drain is not None else 0,
+                    "wind": round(float(dwind), 0) if dwind is not None else 0,
+                }
+            )
 
         return {
             "name": loc.get("name", clean_city),
@@ -482,6 +633,7 @@ def _fetch_pin_telemetry(city_name: str) -> dict:
             "has_storm": bool(has_storm),
             "hourly_temps": temps,
             "hourly_probs": probs,
+            "weekly_days": weekly_days,
         }
     except Exception:
         return {}
@@ -1060,20 +1212,14 @@ def render_weather_zine_ui():
             st.error("Cannot run without `GOOGLE_API_KEY` set in `.env`.")
         else:
             try:
-                agent = load_weather_deep_agent()
                 with st.status(
                     "Reading live sky telemetry & drafting notes...", expanded=True
                 ) as status:
-                    st.write("Checking atmospheric readings & storm signals...")
-                    result = agent.invoke(
-                        {"messages": [{"role": "user", "content": cleaned}]}
-                    )
+                    st.write("Fetching atmospheric readings & pressing PDF...")
+                    report_text, latest_pdf = generate_fast_forecast_and_pdf(cleaned)
                     status.update(
                         label="Bulletin ready", state="complete", expanded=False
                     )
-
-                report_text = extract_final_text(result)
-                latest_pdf = find_latest_pdf()
 
                 st.session_state.last_report = report_text
                 st.session_state.last_query = cleaned
@@ -1091,7 +1237,7 @@ def render_weather_zine_ui():
         if st.session_state.last_query
         else (st.session_state.query_input or "Lahore")
     )
-    pin_data = _fetch_pin_telemetry(target_source) if st.session_state.last_report else {}
+    pin_data = _fetch_pin_telemetry(target_source)
 
     temp_val = float(pin_data["temp"]) if pin_data.get("temp") is not None else 21.0
     gust_val = float(pin_data.get("gusts") or 12)
@@ -1232,6 +1378,51 @@ def render_weather_zine_ui():
                 f"<div style='display:flex; justify-content:space-between; font-family:JetBrains Mono,monospace; font-size:0.72rem; color:#586960;'><span>Hour +{horizon_hr:02d}h · {slot_temp} · {press_val:.0f} hPa · Rain {slot_rain}%</span><span>Active echoes: {cell_count} {cell_desc}</span></div>",
                 unsafe_allow_html=True,
             )
+
+    # 3b. Upcoming 7-Day Full Week Forecast Section
+    weekly_days = pin_data.get("weekly_days") or []
+    with st.container(border=True):
+        st.markdown(
+            f"""
+            <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.65rem;">
+                <div>
+                    <div class="pin-kicker" style="margin-bottom:0.15rem;">UPCOMING 7-DAY FORECAST · {city_label.upper()}</div>
+                    <div style="font-family:'Fraunces',Georgia,serif; font-size:1.3rem; font-weight:700; color:#16221C;">
+                        Full Week Weather &amp; Precipitation Outlook
+                    </div>
+                </div>
+                <span style="background:#E4EFE8; color:#265C44; font-family:'JetBrains Mono',monospace; font-size:0.72rem; font-weight:600; padding:0.25rem 0.7rem; border-radius:999px;">
+                    7-DAY SYNOPTIC OUTLOOK
+                </span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if weekly_days:
+            day_cols = st.columns(len(weekly_days), gap="small")
+            for idx, day_info in enumerate(weekly_days):
+                with day_cols[idx]:
+                    card_bg = "#E4EFE8" if idx == 0 else "#F7FAF8"
+                    card_border = "#265C44" if idx == 0 else "#D7E3DC"
+                    st.markdown(
+                        f"""
+                        <div style="background:{card_bg}; border:1px solid {card_border}; border-radius:18px; padding:0.75rem 0.6rem; text-align:center;">
+                            <div style="font-family:'JetBrains Mono',monospace; font-size:0.74rem; font-weight:700; color:#16221C;">{day_info['day']}</div>
+                            <div style="font-family:'JetBrains Mono',monospace; font-size:0.65rem; color:#586960; margin-bottom:0.35rem;">{day_info['date']}</div>
+                            <div style="font-size:1.45rem; line-height:1.2; margin:0.2rem 0;">{day_info['icon']}</div>
+                            <div style="font-size:0.72rem; color:#265C44; font-weight:600; min-height:2.1em; display:flex; align-items:center; justify-content:center;">{day_info['condition']}</div>
+                            <div style="font-family:'Fraunces',Georgia,serif; font-size:1.05rem; font-weight:700; color:#16221C; margin-top:0.25rem;">
+                                {day_info['max']:.0f}° <span style="font-size:0.82rem; font-weight:500; color:#586960;">/ {day_info['min']:.0f}°</span>
+                            </div>
+                            <div style="font-family:'JetBrains Mono',monospace; font-size:0.66rem; color:#586960; margin-top:0.3rem;">
+                                💧 {day_info['rain']}% · 💨 {day_info['wind']:.0f}k
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+        else:
+            st.caption("Loading 7-day forecast cards...")
 
     # 4. Bottom Bulletin Card (Always visible like the video preview, updates with Agent report)
     with st.container(border=True):
