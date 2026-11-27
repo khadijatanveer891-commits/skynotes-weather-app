@@ -10,6 +10,8 @@ import streamlit.components.v1 as components
 from dotenv import load_dotenv
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
+from google import genai
+from google.genai import types
 
 # Load environment variables from .env
 load_dotenv(override=True)
@@ -173,13 +175,45 @@ def _geocode_location(query: str) -> dict | None:
     return None
 
 
+def _fetch_google_live_weather(city_query: str) -> str:
+    """Use Gemini with live Google Search grounding to retrieve exact real-time weather matching Google Search."""
+    api_key = os.getenv("GOOGLE_API_KEY", "").strip()
+    if not api_key:
+        return ""
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=(
+                f"Search Google for the exact current live weather and 7-day forecast in '{city_query}' right now. "
+                "Report ONLY verified live weather data in this exact concise format:\n"
+                "CURRENT CONDITION: <condition>\n"
+                "TEMPERATURE: <number> °C (Feels like <number> °C)\n"
+                "HUMIDITY: <number>%\n"
+                "WIND: <number> km/h\n"
+                "RAIN PROBABILITY: <number>%\n"
+                "7-DAY OUTLOOK: <brief day-by-day highs/lows and conditions>"
+            ),
+            config=types.GenerateContentConfig(
+                tools=[types.Tool(google_search=types.GoogleSearch())],
+                temperature=0.0,
+            ),
+        )
+        return (response.text or "").strip()
+    except Exception:
+        return ""
+
+
 @tool
 def get_live_weather_and_storm_telemetry(city: str) -> str:
-    """Fetch live weather, wind, humidity, pressure, 24h storm probabilities, and 7-day forecast for any city."""
+    """Fetch live weather (grounded with Google Search + Open-Meteo), wind, humidity, pressure, and 7-day forecast."""
     target_city = _extract_city_name(city)
+    google_live = _fetch_google_live_weather(target_city or city)
     try:
         place = _geocode_location(city)
         if not place:
+            if google_live:
+                return f"LOCATION: {target_city}\nLIVE GOOGLE WEATHER DATA:\n{google_live}"
             return f"Could not find location coordinates for '{city}'."
 
         lat = place["latitude"]
@@ -277,7 +311,14 @@ def get_live_weather_and_storm_telemetry(city: str) -> str:
         )
         week_breakdown = "\n".join(week_lines) if week_lines else "- 7-day data unavailable."
 
+        google_section = (
+            f"VERIFIED GOOGLE LIVE WEATHER (PRIMARY SOURCE):\n{google_live}\n\n"
+            if google_live
+            else ""
+        )
+
         return (
+            f"{google_section}"
             f"LOCATION: {location_label} ({lat:.2f}, {lon:.2f})\n"
             f"OBSERVATION TIME: {curr.get('time', 'N/A')} ({wx.get('timezone', 'local')})\n"
             f"CURRENT CONDITION: {condition}\n"
@@ -292,6 +333,8 @@ def get_live_weather_and_storm_telemetry(city: str) -> str:
             f"7-DAY UPCOMING FORECAST:\n{week_breakdown}"
         )
     except Exception as exc:
+        if google_live:
+            return f"LOCATION: {target_city}\n{google_live}"
         return f"Telemetry lookup failed for '{city}': {exc}"
 
 
@@ -521,10 +564,11 @@ def _cached_llm_briefing(user_query: str, telemetry_report: str) -> str:
     """Cache Gemini editorial formatting for 5 minutes so repeat lookups complete in <0.5s."""
     city_title = _extract_city_name(user_query) or user_query.strip()
     prompt = (
-        "You are SkyNotes' concise meteorological editor. Using ONLY the live telemetry below, "
-        "write a crisp 2-part weather & storm bulletin:\n"
+        "You are SkyNotes' concise meteorological editor. Prioritize VERIFIED GOOGLE LIVE WEATHER figures "
+        "(temperature, humidity, wind, rain probability, condition) if present so numbers match Google Search exactly, "
+        "and supplement with pressure/storm details from the station telemetry below. Write a crisp 2-part bulletin:\n"
         "Line 1: A short punchy newspaper headline (plain text, no markdown symbols).\n"
-        "Line 2+: A concise markdown summary (bullet points for Temperature, Humidity, Wind, Pressure, 24h Peak Rain/Storm Risk, and a 2-sentence storm & week outlook).\n\n"
+        "Line 2+: A concise markdown summary (bullet points for Condition, Temperature, Humidity, Wind, Pressure, 24h Rain/Storm Risk, and a 2-sentence storm & week outlook).\n\n"
         f"USER QUERY: {user_query}\n\n"
         f"LIVE TELEMETRY:\n{telemetry_report}"
     )
