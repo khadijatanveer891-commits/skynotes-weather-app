@@ -134,7 +134,7 @@ def _http_get_json(url: str, params: dict, attempts: int = 2) -> dict:
     for _ in range(attempts):
         try:
             with requests.Session() as session:
-                resp = session.get(url, params=params, headers=headers, timeout=5)
+                resp = session.get(url, params=params, headers=headers, timeout=6)
                 resp.raise_for_status()
                 return resp.json()
         except Exception as exc:
@@ -143,16 +143,28 @@ def _http_get_json(url: str, params: dict, attempts: int = 2) -> dict:
 
 
 def _extract_city_name(raw_query: str) -> str:
-    """Extract clean city/valley name while preserving multi-word names like 'Naran Pakistan'."""
+    """Extract clean city/valley name from conversational questions like 'snowfall chance today in New York'."""
+    text = raw_query.strip()
+    # First check explicit prepositions like 'in New York' or 'to Naran'
+    prep_match = re.search(
+        r"\b(?:in|at|for|to|around|near)\s+([a-zA-Z\s,-]{2,40})$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if prep_match:
+        candidate = prep_match.group(1)
+    else:
+        candidate = text
+
     cleaned = re.sub(
-        r"\b(check|live|weather|in|and|predict|any|storms?|or|rain|the|next|24|hours?|forecast|for|what|is|of|at|it|safe|to|travel|visit|go|trip|this|week|today|tomorrow|tonight|should|i|wear|carry|bring|will|there|be)\b",
+        r"\b(check|live|weather|in|and|predict|any|storms?|thunderstorms?|rain|snow|snowfall|chance|chances|probability|temperature|wind|humidity|or|the|next|24|hours?|forecast|for|what|is|of|at|it|safe|to|travel|visit|go|trip|this|week|weekend|today|tody|tomorrow|tonight|now|currently|should|i|wear|carry|bring|will|there|be)\b",
         " ",
-        raw_query,
+        candidate,
         flags=re.IGNORECASE,
     )
     cleaned = re.sub(r"[^a-zA-Z\s,-]", " ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" ,-")
-    return cleaned if cleaned else raw_query.strip()
+    return cleaned if cleaned else text
 
 
 def _geocode_location(query: str) -> dict | None:
@@ -200,18 +212,21 @@ def _fetch_google_live_weather(city_query: str) -> str:
     api_key = get_google_api_key()
     if not api_key:
         return ""
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=18000),
+    )
     prompt = (
-        f"Search Google for the exact current live weather and 7-day forecast in '{city_query}' right now. "
-        "Reply ONLY with verified live weather values in this exact compact format:\n"
+        f"Live weather & 7-day forecast in '{city_query}' right now. "
+        "Reply ONLY with compact lines:\n"
         "CURRENT CONDITION: <condition>\n"
         "TEMPERATURE: <number> °C (Feels like <number> °C)\n"
         "HUMIDITY: <number>%\n"
         "WIND: <number> km/h\n"
-        "RAIN PROBABILITY: <number>%\n"
-        "7-DAY OUTLOOK: <brief day-by-day highs/lows and conditions>"
+        "RAIN/SNOW PROBABILITY: <number>%\n"
+        "7-DAY OUTLOOK: <brief highs/lows & precipitation>"
     )
-    for model_name in ("gemini-3.1-flash-lite", "gemini-3.0-flash", "gemini-flash-latest"):
+    for model_name in ("gemini-3.1-flash-lite", "gemini-3.0-flash"):
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -291,19 +306,19 @@ def fetch_live_weather_telemetry_text(city: str) -> str:
         for t, p, pr, c, g in zip(times, probs, precips, codes, gusts):
             if (
                 (p is not None and p >= 45)
-                or (c in (80, 81, 82, 95, 96, 99))
+                or (c in (71, 73, 75, 80, 81, 82, 95, 96, 99))
                 or (g is not None and g >= 45)
             ):
                 hour_label = t.split("T")[-1] if "T" in t else t
                 desc = WEATHER_CODE_MAP.get(c, "Unsettled")
                 storm_hours.append(
-                    f"- {hour_label}: {desc}, Rain Prob {p}%, Precip {pr} mm, Gusts {g} km/h"
+                    f"- {hour_label}: {desc}, Precip Prob {p}%, Precip {pr} mm, Gusts {g} km/h"
                 )
 
         if max_rain_prob >= 70 or any(c in (95, 96, 99) for c in codes) or (max_gust or 0) >= 55:
-            storm_risk = "HIGH STORM / SEVERE RAIN RISK"
+            storm_risk = "HIGH STORM / SEVERE PRECIPITATION RISK"
         elif max_rain_prob >= 35 or (max_gust or 0) >= 38:
-            storm_risk = "MODERATE RAIN / GUSTY WIND RISK"
+            storm_risk = "MODERATE PRECIPITATION / GUSTY WIND RISK"
         else:
             storm_risk = "LOW STORM RISK (STABLE CONDITIONS)"
 
@@ -325,14 +340,14 @@ def fetch_live_weather_telemetry_text(city: str) -> str:
                 day_lbl = dt_str
             cond_lbl = WEATHER_CODE_MAP.get(dc, "Clear")
             week_lines.append(
-                f"- {day_lbl}: {cond_lbl} | High {tmax}°C / Low {tmin}°C | Rain {drain or 0}% | Wind {dwind or 0} km/h"
+                f"- {day_lbl}: {cond_lbl} | High {tmax}°C / Low {tmin}°C | Precip {drain or 0}% | Wind {dwind or 0} km/h"
             )
 
         location_label = ", ".join(part for part in [resolved_name, admin1, country] if part)
         storm_breakdown = (
             "\n".join(storm_hours[:6])
             if storm_hours
-            else "- No significant rain or storm spikes in the next 24 hours."
+            else "- No significant rain, snow, or storm spikes in the next 24 hours."
         )
         week_breakdown = "\n".join(week_lines) if week_lines else "- 7-day data unavailable."
 
@@ -351,7 +366,7 @@ def fetch_live_weather_telemetry_text(city: str) -> str:
             f"HUMIDITY: {curr.get('relative_humidity_2m')}%\n"
             f"WIND: {curr.get('wind_speed_10m')} km/h (Gusts up to {curr.get('wind_gusts_10m')} km/h)\n"
             f"SURFACE PRESSURE: {curr.get('surface_pressure')} hPa\n"
-            f"24H PEAK RAIN PROBABILITY: {max_rain_prob}%\n"
+            f"24H PEAK PRECIP PROBABILITY: {max_rain_prob}%\n"
             f"24H PEAK WIND GUSTS: {max_gust} km/h\n"
             f"STORM ASSESSMENT: {storm_risk}\n"
             f"NOTABLE 24H WINDOWS:\n{storm_breakdown}\n"
@@ -552,12 +567,12 @@ def load_fast_weather_llm(model_name: str = "gemini-3.1-flash-lite"):
         vertexai=False,
         temperature=0.1,
         max_retries=1,
-        timeout=12,
+        timeout=30,
     )
 
 
 def _invoke_gemini_with_fallback(prompt: str) -> str:
-    """Invoke Gemini with automatic model fallback so retired model IDs never break the app."""
+    """Invoke Gemini with automatic model fallback and generous timeout so 504 errors don't happen."""
     last_exc = None
     for model_name in ("gemini-3.1-flash-lite", "gemini-3.0-flash", "gemini-flash-latest"):
         try:
@@ -625,7 +640,7 @@ def answer_weather_agent_question(question: str, active_city: str, chat_history:
     prompt = (
         "You are SkyNotes' friendly, expert Weather & Storm AI Agent. "
         "Use the LIVE TELEMETRY below (prioritizing VERIFIED GOOGLE LIVE WEATHER if present) to answer the user's question accurately, concisely, and helpfully. "
-        "You can answer questions about travel, clothing, rain/storm timing, wind, temperature, or multi-day plans.\n\n"
+        "You can answer questions about travel, clothing, rain/snow/storm timing, wind, temperature, or multi-day plans.\n\n"
         f"ACTIVE STATION: {active_city}\n"
         f"RECENT CHAT:\n{recent_turns}\n\n"
         f"USER QUESTION: {question}\n\n"
@@ -1132,7 +1147,7 @@ def render_weather_zine_ui():
         st.session_state.agent_chat_history = [
             {
                 "role": "assistant",
-                "content": "Hi! I'm your **SkyNotes Weather Agent**. Ask me anything about live weather, rain chances, road trips, or storm risks in any city or valley!",
+                "content": "Hi! I'm your **SkyNotes Weather Agent**. Ask me anything about live weather, rain/snow chances, road trips, or storm risks in any city or valley!",
             }
         ]
 
@@ -1269,7 +1284,7 @@ def render_weather_zine_ui():
             except Exception as exc:
                 st.error(f"Could not complete forecast: {exc}")
 
-    # 3. Center 2-Column Workbench: Left Doppler Radar | Right Scrubber & Checklist
+    # Resolve live telemetry metrics for the active query
     target_source = (
         re.sub(r"[<>]", "", st.session_state.last_query)
         if st.session_state.last_query
@@ -1290,7 +1305,238 @@ def render_weather_zine_ui():
 
     hourly_temps = pin_data.get("hourly_temps") or []
     hourly_probs = pin_data.get("hourly_probs") or []
+    horizon_hr = st.session_state.horizon_hour
 
+    slot_temp = (
+        f"{float(hourly_temps[horizon_hr]):.1f}°C"
+        if horizon_hr < len(hourly_temps) and hourly_temps[horizon_hr] is not None
+        else f"{temp_val:.1f}°C"
+    )
+    base_slot_rain = (
+        int(hourly_probs[horizon_hr])
+        if horizon_hr < len(hourly_probs) and hourly_probs[horizon_hr] is not None
+        else peak_rain
+    )
+    slot_rain = min(98, base_slot_rain + st.session_state.squall_boost)
+
+    # 3. FRONT & CENTER: Weather & Storm Bulletin + Download/Delete PDF Controls
+    with st.container(border=True):
+        updated_stamp = st.session_state.last_run_time or "Updated live"
+        st.markdown(
+            f"""
+            <div class="dispatch-banner">
+                <span class="live-dot-pill">● DISPATCH READY</span>
+                <span>{updated_stamp}</span>
+            </div>
+            <div style="font-family:'Fraunces',Georgia,serif; font-size:1.45rem; font-weight:700; color:#16221C; margin-bottom:0.45rem;">
+                {city_label} — 24-Hour Weather &amp; Storm Bulletin
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        if st.session_state.last_report:
+            st.markdown(st.session_state.last_report)
+        else:
+            st.markdown(
+                f"Current scan for **{city_label}** at **+{horizon_hr:02d}h** shows **{slot_temp}**, surface pressure **{press_val:.0f} hPa**, winds near **{gust_val:.0f} km/h**, and **{slot_rain}%** storm/rain probability. Click **Dispatch Forecast & PDF** above to generate a full AI meteorological briefing and downloadable PDF."
+            )
+
+        pdf_path = (
+            Path(st.session_state.last_pdf_path)
+            if st.session_state.last_pdf_path
+            else find_latest_pdf()
+        )
+        if pdf_path and pdf_path.exists():
+            dl_col, del_col = st.columns([2.2, 1.0], gap="small")
+            with dl_col:
+                with open(pdf_path, "rb") as pdf_file:
+                    st.download_button(
+                        label=f"📄 Download PDF · {pdf_path.name}",
+                        data=pdf_file.read(),
+                        file_name=pdf_path.name,
+                        mime="application/pdf",
+                        type="primary",
+                        key=f"front_dl_{pdf_path.name}",
+                        use_container_width=True,
+                    )
+            with del_col:
+                if st.button(
+                    "🗑️ Delete PDF",
+                    key=f"front_del_{pdf_path.name}",
+                    use_container_width=True,
+                ):
+                    try:
+                        pdf_path.unlink()
+                        st.session_state.last_pdf_path = None
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"Could not delete PDF: {err}")
+
+    # 4. Upcoming 7-Day Full Week Forecast Section
+    weekly_days = pin_data.get("weekly_days") or []
+    with st.container(border=True):
+        st.markdown(
+            f"""
+            <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.65rem;">
+                <div>
+                    <div class="pin-kicker" style="margin-bottom:0.15rem;">UPCOMING 7-DAY FORECAST · {city_label.upper()}</div>
+                    <div style="font-family:'Fraunces',Georgia,serif; font-size:1.3rem; font-weight:700; color:#16221C;">
+                        Full Week Weather &amp; Precipitation Outlook
+                    </div>
+                </div>
+                <span style="background:#E4EFE8; color:#265C44; font-family:'JetBrains Mono',monospace; font-size:0.72rem; font-weight:600; padding:0.25rem 0.7rem; border-radius:999px;">
+                    7-DAY SYNOPTIC OUTLOOK
+                </span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        if weekly_days:
+            day_cols = st.columns(len(weekly_days), gap="small")
+            for idx, day_info in enumerate(weekly_days):
+                with day_cols[idx]:
+                    card_bg = "#E4EFE8" if idx == 0 else "#F7FAF8"
+                    card_border = "#265C44" if idx == 0 else "#D7E3DC"
+                    st.markdown(
+                        f"""
+                        <div style="background:{card_bg}; border:1px solid {card_border}; border-radius:18px; padding:0.75rem 0.6rem; text-align:center;">
+                            <div style="font-family:'JetBrains Mono',monospace; font-size:0.74rem; font-weight:700; color:#16221C;">{day_info['day']}</div>
+                            <div style="font-family:'JetBrains Mono',monospace; font-size:0.65rem; color:#586960; margin-bottom:0.35rem;">{day_info['date']}</div>
+                            <div style="font-size:1.45rem; line-height:1.2; margin:0.2rem 0;">{day_info['icon']}</div>
+                            <div style="font-size:0.72rem; color:#265C44; font-weight:600; min-height:2.1em; display:flex; align-items:center; justify-content:center;">{day_info['condition']}</div>
+                            <div style="font-family:'Fraunces',Georgia,serif; font-size:1.05rem; font-weight:700; color:#16221C; margin-top:0.25rem;">
+                                {day_info['max']:.0f}° <span style="font-size:0.82rem; font-weight:500; color:#586960;">/ {day_info['min']:.0f}°</span>
+                            </div>
+                            <div style="font-family:'JetBrains Mono',monospace; font-size:0.66rem; color:#586960; margin-top:0.3rem;">
+                                💧 {day_info['rain']}% · 💨 {day_info['wind']:.0f}k
+                            </div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True,
+                    )
+        else:
+            st.caption("Loading 7-day forecast cards...")
+
+    # 5. Ask the Weather Agent Section (with Download & Delete PDF options)
+    with st.container(border=True):
+        st.markdown(
+            f"""
+            <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.5rem;">
+                <div>
+                    <div class="pin-kicker" style="margin-bottom:0.15rem;">INTERACTIVE METEOROLOGY ASSISTANT · {city_label.upper()}</div>
+                    <div style="font-family:'Fraunces',Georgia,serif; font-size:1.35rem; font-weight:700; color:#16221C;">
+                        💬 Ask the Weather Agent
+                    </div>
+                </div>
+                <span style="background:#E4EFE8; color:#265C44; font-family:'JetBrains Mono',monospace; font-size:0.72rem; font-weight:600; padding:0.25rem 0.7rem; border-radius:999px;">
+                    LIVE GROUNDED Q&amp;A
+                </span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        sample_qs = [
+            f"Will it rain in {city_label} today?",
+            "Is it safe to travel to Naran this week?",
+            f"What should I wear in {city_label} tonight?",
+        ]
+        sq_cols = st.columns(len(sample_qs) + 1, gap="small")
+        selected_sample = None
+        for idx, sq in enumerate(sample_qs):
+            with sq_cols[idx]:
+                if st.button(sq, key=f"sample_q_{idx}", use_container_width=True):
+                    selected_sample = sq
+        with sq_cols[-1]:
+            if st.button("🧹 Clear Chat", key="clear_agent_chat", use_container_width=True):
+                st.session_state.agent_chat_history = [
+                    {
+                        "role": "assistant",
+                        "content": "Chat cleared! Ask me any weather, storm, or travel question.",
+                    }
+                ]
+                st.session_state.agent_pdf_path = None
+                st.rerun()
+
+        for msg in st.session_state.agent_chat_history:
+            with st.chat_message(msg["role"], avatar="🌿" if msg["role"] == "assistant" else "🧭"):
+                st.markdown(msg["content"])
+
+        with st.form("ask_agent_form", clear_on_submit=True):
+            ask_col, send_col = st.columns([4.0, 1.0], gap="small")
+            with ask_col:
+                agent_prompt = st.text_input(
+                    "Ask any weather question",
+                    label_visibility="collapsed",
+                    placeholder="Ask anything... e.g., Is there any snowfall chance today in New York?",
+                )
+            with send_col:
+                ask_submitted = st.form_submit_button(
+                    "Ask Agent", type="primary", use_container_width=True
+                )
+
+        final_question = selected_sample or (agent_prompt.strip() if ask_submitted else "")
+        if final_question:
+            if not api_key:
+                st.error("Cannot run without `GOOGLE_API_KEY` configured in Secrets or `.env`.")
+            else:
+                st.session_state.agent_chat_history.append(
+                    {"role": "user", "content": final_question}
+                )
+                with st.spinner("Checking live atmospheric telemetry & drafting answer..."):
+                    reply = answer_weather_agent_question(
+                        final_question,
+                        city_label,
+                        st.session_state.agent_chat_history,
+                    )
+                    q_city = _extract_city_name(final_question) or city_label
+                    save_weather_bulletin_pdf.invoke(
+                        {
+                            "city_or_topic": f"Agent_{q_city}",
+                            "headline": f"Weather Q&A: {final_question[:65]}",
+                            "bulletin_body": f"Question: {final_question}\n\n{reply}",
+                        }
+                    )
+                    latest_agent_pdf = find_latest_pdf()
+                    st.session_state.agent_pdf_path = (
+                        str(latest_agent_pdf) if latest_agent_pdf else None
+                    )
+                st.session_state.agent_chat_history.append(
+                    {"role": "assistant", "content": reply}
+                )
+                st.rerun()
+
+        # Download & Delete PDF controls inside the Ask the Agent query section
+        agent_pdf_str = st.session_state.get("agent_pdf_path")
+        agent_pdf = Path(agent_pdf_str) if agent_pdf_str else None
+        if agent_pdf and agent_pdf.exists():
+            a_dl_col, a_del_col = st.columns([2.2, 1.0], gap="small")
+            with a_dl_col:
+                with open(agent_pdf, "rb") as apdf_file:
+                    st.download_button(
+                        label=f"📄 Download Agent PDF · {agent_pdf.name}",
+                        data=apdf_file.read(),
+                        file_name=agent_pdf.name,
+                        mime="application/pdf",
+                        type="primary",
+                        key=f"agent_dl_{agent_pdf.name}",
+                        use_container_width=True,
+                    )
+            with a_del_col:
+                if st.button(
+                    "🗑️ Delete PDF",
+                    key=f"agent_del_{agent_pdf.name}",
+                    use_container_width=True,
+                ):
+                    try:
+                        agent_pdf.unlink()
+                        st.session_state.agent_pdf_path = None
+                        st.rerun()
+                    except Exception as err:
+                        st.error(f"Could not delete PDF: {err}")
+
+    # 6. LAST SECTION: Doppler Cell Radar + 24-Hour Timeline Scrubber + Field Carry Checklist
     radar_col, ctrl_col = st.columns([1.45, 1.0], gap="medium")
 
     with ctrl_col:
@@ -1418,182 +1664,6 @@ def render_weather_zine_ui():
                 f"<div style='display:flex; justify-content:space-between; font-family:JetBrains Mono,monospace; font-size:0.72rem; color:#586960;'><span>Hour +{horizon_hr:02d}h · {slot_temp} · {press_val:.0f} hPa · Rain {slot_rain}%</span><span>Active echoes: {cell_count} {cell_desc}</span></div>",
                 unsafe_allow_html=True,
             )
-
-    # 3b. Upcoming 7-Day Full Week Forecast Section
-    weekly_days = pin_data.get("weekly_days") or []
-    with st.container(border=True):
-        st.markdown(
-            f"""
-            <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.65rem;">
-                <div>
-                    <div class="pin-kicker" style="margin-bottom:0.15rem;">UPCOMING 7-DAY FORECAST · {city_label.upper()}</div>
-                    <div style="font-family:'Fraunces',Georgia,serif; font-size:1.3rem; font-weight:700; color:#16221C;">
-                        Full Week Weather &amp; Precipitation Outlook
-                    </div>
-                </div>
-                <span style="background:#E4EFE8; color:#265C44; font-family:'JetBrains Mono',monospace; font-size:0.72rem; font-weight:600; padding:0.25rem 0.7rem; border-radius:999px;">
-                    7-DAY SYNOPTIC OUTLOOK
-                </span>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        if weekly_days:
-            day_cols = st.columns(len(weekly_days), gap="small")
-            for idx, day_info in enumerate(weekly_days):
-                with day_cols[idx]:
-                    card_bg = "#E4EFE8" if idx == 0 else "#F7FAF8"
-                    card_border = "#265C44" if idx == 0 else "#D7E3DC"
-                    st.markdown(
-                        f"""
-                        <div style="background:{card_bg}; border:1px solid {card_border}; border-radius:18px; padding:0.75rem 0.6rem; text-align:center;">
-                            <div style="font-family:'JetBrains Mono',monospace; font-size:0.74rem; font-weight:700; color:#16221C;">{day_info['day']}</div>
-                            <div style="font-family:'JetBrains Mono',monospace; font-size:0.65rem; color:#586960; margin-bottom:0.35rem;">{day_info['date']}</div>
-                            <div style="font-size:1.45rem; line-height:1.2; margin:0.2rem 0;">{day_info['icon']}</div>
-                            <div style="font-size:0.72rem; color:#265C44; font-weight:600; min-height:2.1em; display:flex; align-items:center; justify-content:center;">{day_info['condition']}</div>
-                            <div style="font-family:'Fraunces',Georgia,serif; font-size:1.05rem; font-weight:700; color:#16221C; margin-top:0.25rem;">
-                                {day_info['max']:.0f}° <span style="font-size:0.82rem; font-weight:500; color:#586960;">/ {day_info['min']:.0f}°</span>
-                            </div>
-                            <div style="font-family:'JetBrains Mono',monospace; font-size:0.66rem; color:#586960; margin-top:0.3rem;">
-                                💧 {day_info['rain']}% · 💨 {day_info['wind']:.0f}k
-                            </div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
-                    )
-        else:
-            st.caption("Loading 7-day forecast cards...")
-
-    # 4. Bottom Bulletin Card
-    with st.container(border=True):
-        updated_stamp = st.session_state.last_run_time or "Updated live"
-        st.markdown(
-            f"""
-            <div class="dispatch-banner">
-                <span class="live-dot-pill">● DISPATCH READY</span>
-                <span>{updated_stamp}</span>
-            </div>
-            <div style="font-family:'Fraunces',Georgia,serif; font-size:1.45rem; font-weight:700; color:#16221C; margin-bottom:0.45rem;">
-                {city_label} — 24-Hour Weather &amp; Storm Bulletin
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        if st.session_state.last_report:
-            st.markdown(st.session_state.last_report)
-        else:
-            st.markdown(
-                f"Current scan for **{city_label}** at **+{horizon_hr:02d}h** shows **{slot_temp}**, surface pressure **{press_val:.0f} hPa**, winds near **{gust_val:.0f} km/h**, and **{slot_rain}%** storm/rain probability. Click **Dispatch Forecast & PDF** above to generate a full AI meteorological briefing and downloadable PDF."
-            )
-
-        pdf_path = (
-            Path(st.session_state.last_pdf_path)
-            if st.session_state.last_pdf_path
-            else find_latest_pdf()
-        )
-        if pdf_path and pdf_path.exists():
-            dl_col, del_col = st.columns([2.2, 1.0], gap="small")
-            with dl_col:
-                with open(pdf_path, "rb") as pdf_file:
-                    st.download_button(
-                        label=f"📄 Download PDF · {pdf_path.name}",
-                        data=pdf_file.read(),
-                        file_name=pdf_path.name,
-                        mime="application/pdf",
-                        type="primary",
-                        use_container_width=True,
-                    )
-            with del_col:
-                if st.button(
-                    "🗑️ Delete PDF",
-                    key=f"main_del_{pdf_path.name}",
-                    use_container_width=True,
-                ):
-                    try:
-                        pdf_path.unlink()
-                        st.session_state.last_pdf_path = None
-                        st.rerun()
-                    except Exception as err:
-                        st.error(f"Could not delete PDF: {err}")
-
-    # 5. Ask the Weather Agent Section (Interactive Conversational Q&A)
-    with st.container(border=True):
-        st.markdown(
-            f"""
-            <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.5rem;">
-                <div>
-                    <div class="pin-kicker" style="margin-bottom:0.15rem;">INTERACTIVE METEOROLOGY ASSISTANT · {city_label.upper()}</div>
-                    <div style="font-family:'Fraunces',Georgia,serif; font-size:1.35rem; font-weight:700; color:#16221C;">
-                        💬 Ask the Weather Agent
-                    </div>
-                </div>
-                <span style="background:#E4EFE8; color:#265C44; font-family:'JetBrains Mono',monospace; font-size:0.72rem; font-weight:600; padding:0.25rem 0.7rem; border-radius:999px;">
-                    LIVE GROUNDED Q&amp;A
-                </span>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        # Quick sample question buttons
-        sample_qs = [
-            f"Will it rain in {city_label} today?",
-            "Is it safe to travel to Naran this week?",
-            f"What should I wear in {city_label} tonight?",
-        ]
-        sq_cols = st.columns(len(sample_qs) + 1, gap="small")
-        selected_sample = None
-        for idx, sq in enumerate(sample_qs):
-            with sq_cols[idx]:
-                if st.button(sq, key=f"sample_q_{idx}", use_container_width=True):
-                    selected_sample = sq
-        with sq_cols[-1]:
-            if st.button("🧹 Clear Chat", key="clear_agent_chat", use_container_width=True):
-                st.session_state.agent_chat_history = [
-                    {
-                        "role": "assistant",
-                        "content": "Chat cleared! Ask me any weather, storm, or travel question.",
-                    }
-                ]
-                st.rerun()
-
-        # Render conversation history
-        for msg in st.session_state.agent_chat_history:
-            with st.chat_message(msg["role"], avatar="🌿" if msg["role"] == "assistant" else "🧭"):
-                st.markdown(msg["content"])
-
-        with st.form("ask_agent_form", clear_on_submit=True):
-            ask_col, send_col = st.columns([4.0, 1.0], gap="small")
-            with ask_col:
-                agent_prompt = st.text_input(
-                    "Ask any weather question",
-                    label_visibility="collapsed",
-                    placeholder="Ask anything... e.g., Will there be thunderstorms in Hunza tomorrow? Should I carry an umbrella?",
-                )
-            with send_col:
-                ask_submitted = st.form_submit_button(
-                    "Ask Agent", type="primary", use_container_width=True
-                )
-
-        final_question = selected_sample or (agent_prompt.strip() if ask_submitted else "")
-        if final_question:
-            if not api_key:
-                st.error("Cannot run without `GOOGLE_API_KEY` configured in Secrets or `.env`.")
-            else:
-                st.session_state.agent_chat_history.append(
-                    {"role": "user", "content": final_question}
-                )
-                with st.spinner("Checking live atmospheric telemetry & drafting answer..."):
-                    reply = answer_weather_agent_question(
-                        final_question,
-                        city_label,
-                        st.session_state.agent_chat_history,
-                    )
-                st.session_state.agent_chat_history.append(
-                    {"role": "assistant", "content": reply}
-                )
-                st.rerun()
 
 
 if __name__ == "__main__":
