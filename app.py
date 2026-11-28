@@ -593,6 +593,33 @@ def generate_fast_forecast_and_pdf(user_query: str) -> tuple[str, Path | None]:
     return report_md, find_latest_pdf()
 
 
+def answer_weather_agent_question(question: str, active_city: str, chat_history: list[dict]) -> str:
+    """Answer any conversational weather question using live grounded telemetry + chat context."""
+    target_city = _extract_city_name(question)
+    if not target_city or target_city.lower() in ("it", "there", "today", "tomorrow", "week", "weather"):
+        target_city = active_city or "Lahore"
+    telemetry_report = fetch_live_weather_telemetry_text(target_city)
+
+    recent_turns = "\n".join(
+        f"{m['role'].upper()}: {m['content']}" for m in chat_history[-4:]
+    )
+    prompt = (
+        "You are SkyNotes' friendly, expert Weather & Storm AI Agent. "
+        "Use the LIVE TELEMETRY below (prioritizing VERIFIED GOOGLE LIVE WEATHER if present) to answer the user's question accurately, concisely, and helpfully. "
+        "You can answer questions about travel, clothing, rain/storm timing, wind, temperature, or multi-day plans.\n\n"
+        f"ACTIVE STATION: {active_city}\n"
+        f"RECENT CHAT:\n{recent_turns}\n\n"
+        f"USER QUESTION: {question}\n\n"
+        f"LIVE TELEMETRY:\n{telemetry_report}"
+    )
+    try:
+        llm = load_fast_weather_llm()
+        ai_msg = llm.invoke(prompt)
+        return extract_final_text(ai_msg)
+    except Exception as exc:
+        return f"I couldn't reach the AI model right now ({exc}), but here is the live telemetry for **{target_city}**:\n\n```\n{telemetry_report}\n```"
+
+
 # =========================================================
 # 3. SKYNOTES CLOUD ZINE UI (MATCHA THEME + 7-DAY FORECAST)
 # =========================================================
@@ -1084,6 +1111,13 @@ def render_weather_zine_ui():
         st.session_state.horizon_hour = 0
     if "squall_boost" not in st.session_state:
         st.session_state.squall_boost = 0
+    if "agent_chat_history" not in st.session_state:
+        st.session_state.agent_chat_history = [
+            {
+                "role": "assistant",
+                "content": "Hi! I'm your **SkyNotes Weather Agent**. Ask me anything about live weather, rain chances, road trips, or storm risks in any city or valley!",
+            }
+        ]
 
     with st.sidebar:
         st.markdown("### 🗂️ Zine PDF Archive")
@@ -1465,6 +1499,84 @@ def render_weather_zine_ui():
                         st.rerun()
                     except Exception as err:
                         st.error(f"Could not delete PDF: {err}")
+
+    # 5. Ask the Weather Agent Section (Interactive Conversational Q&A)
+    with st.container(border=True):
+        st.markdown(
+            f"""
+            <div style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:0.5rem; margin-bottom:0.5rem;">
+                <div>
+                    <div class="pin-kicker" style="margin-bottom:0.15rem;">INTERACTIVE METEOROLOGY ASSISTANT · {city_label.upper()}</div>
+                    <div style="font-family:'Fraunces',Georgia,serif; font-size:1.35rem; font-weight:700; color:#16221C;">
+                        💬 Ask the Weather Agent
+                    </div>
+                </div>
+                <span style="background:#E4EFE8; color:#265C44; font-family:'JetBrains Mono',monospace; font-size:0.72rem; font-weight:600; padding:0.25rem 0.7rem; border-radius:999px;">
+                    LIVE GROUNDED Q&amp;A
+                </span>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        # Quick sample question buttons
+        sample_qs = [
+            f"Will it rain in {city_label} today?",
+            "Is it safe to travel to Naran this week?",
+            f"What should I wear in {city_label} tonight?",
+        ]
+        sq_cols = st.columns(len(sample_qs) + 1, gap="small")
+        selected_sample = None
+        for idx, sq in enumerate(sample_qs):
+            with sq_cols[idx]:
+                if st.button(sq, key=f"sample_q_{idx}", use_container_width=True):
+                    selected_sample = sq
+        with sq_cols[-1]:
+            if st.button("🧹 Clear Chat", key="clear_agent_chat", use_container_width=True):
+                st.session_state.agent_chat_history = [
+                    {
+                        "role": "assistant",
+                        "content": "Chat cleared! Ask me any weather, storm, or travel question.",
+                    }
+                ]
+                st.rerun()
+
+        # Render conversation history
+        for msg in st.session_state.agent_chat_history:
+            with st.chat_message(msg["role"], avatar="🌿" if msg["role"] == "assistant" else "🧭"):
+                st.markdown(msg["content"])
+
+        with st.form("ask_agent_form", clear_on_submit=True):
+            ask_col, send_col = st.columns([4.0, 1.0], gap="small")
+            with ask_col:
+                agent_prompt = st.text_input(
+                    "Ask any weather question",
+                    label_visibility="collapsed",
+                    placeholder="Ask anything... e.g., Will there be thunderstorms in Hunza tomorrow? Should I carry an umbrella?",
+                )
+            with send_col:
+                ask_submitted = st.form_submit_button(
+                    "Ask Agent", type="primary", use_container_width=True
+                )
+
+        final_question = selected_sample or (agent_prompt.strip() if ask_submitted else "")
+        if final_question:
+            if not api_key:
+                st.error("Cannot run without `GOOGLE_API_KEY` configured in Secrets or `.env`.")
+            else:
+                st.session_state.agent_chat_history.append(
+                    {"role": "user", "content": final_question}
+                )
+                with st.spinner("Checking live atmospheric telemetry & drafting answer..."):
+                    reply = answer_weather_agent_question(
+                        final_question,
+                        city_label,
+                        st.session_state.agent_chat_history,
+                    )
+                st.session_state.agent_chat_history.append(
+                    {"role": "assistant", "content": reply}
+                )
+                st.rerun()
 
 
 if __name__ == "__main__":
