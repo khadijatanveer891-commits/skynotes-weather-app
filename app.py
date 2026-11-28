@@ -145,7 +145,7 @@ def _http_get_json(url: str, params: dict, attempts: int = 2) -> dict:
 def _extract_city_name(raw_query: str) -> str:
     """Extract clean city/valley name while preserving multi-word names like 'Naran Pakistan'."""
     cleaned = re.sub(
-        r"\b(check|live|weather|in|and|predict|any|storms?|or|rain|the|next|24|hours?|forecast|for|what|is|of|at)\b",
+        r"\b(check|live|weather|in|and|predict|any|storms?|or|rain|the|next|24|hours?|forecast|for|what|is|of|at|it|safe|to|travel|visit|go|trip|this|week|today|tomorrow|tonight|should|i|wear|carry|bring|will|there|be)\b",
         " ",
         raw_query,
         flags=re.IGNORECASE,
@@ -200,28 +200,33 @@ def _fetch_google_live_weather(city_query: str) -> str:
     api_key = get_google_api_key()
     if not api_key:
         return ""
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=(
-                f"Search Google for the exact current live weather and 7-day forecast in '{city_query}' right now. "
-                "Reply ONLY with verified live weather values in this exact compact format:\n"
-                "CURRENT CONDITION: <condition>\n"
-                "TEMPERATURE: <number> °C (Feels like <number> °C)\n"
-                "HUMIDITY: <number>%\n"
-                "WIND: <number> km/h\n"
-                "RAIN PROBABILITY: <number>%\n"
-                "7-DAY OUTLOOK: <brief day-by-day highs/lows and conditions>"
-            ),
-            config=types.GenerateContentConfig(
-                tools=[types.Tool(google_search=types.GoogleSearch())],
-                temperature=0.0,
-            ),
-        )
-        return (response.text or "").strip()
-    except Exception:
-        return ""
+    client = genai.Client(api_key=api_key)
+    prompt = (
+        f"Search Google for the exact current live weather and 7-day forecast in '{city_query}' right now. "
+        "Reply ONLY with verified live weather values in this exact compact format:\n"
+        "CURRENT CONDITION: <condition>\n"
+        "TEMPERATURE: <number> °C (Feels like <number> °C)\n"
+        "HUMIDITY: <number>%\n"
+        "WIND: <number> km/h\n"
+        "RAIN PROBABILITY: <number>%\n"
+        "7-DAY OUTLOOK: <brief day-by-day highs/lows and conditions>"
+    )
+    for model_name in ("gemini-3.1-flash-lite", "gemini-3.0-flash", "gemini-flash-latest"):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.0,
+                ),
+            )
+            txt = (response.text or "").strip()
+            if txt:
+                return txt
+        except Exception:
+            continue
+    return ""
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -539,16 +544,32 @@ def extract_final_text(result) -> str:
 
 
 @st.cache_resource
-def load_fast_weather_llm():
+def load_fast_weather_llm(model_name: str = "gemini-3.1-flash-lite"):
     api_key = get_google_api_key()
     return ChatGoogleGenerativeAI(
-        model="gemini-2.5-flash",
+        model=model_name,
         api_key=api_key,
         vertexai=False,
         temperature=0.1,
         max_retries=1,
         timeout=12,
     )
+
+
+def _invoke_gemini_with_fallback(prompt: str) -> str:
+    """Invoke Gemini with automatic model fallback so retired model IDs never break the app."""
+    last_exc = None
+    for model_name in ("gemini-3.1-flash-lite", "gemini-3.0-flash", "gemini-flash-latest"):
+        try:
+            llm = load_fast_weather_llm(model_name)
+            ai_msg = llm.invoke(prompt)
+            text = extract_final_text(ai_msg)
+            if text:
+                return text
+        except Exception as exc:
+            last_exc = exc
+            continue
+    raise RuntimeError(str(last_exc))
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -566,9 +587,7 @@ def _cached_llm_briefing(user_query: str, telemetry_report: str) -> str:
         f"LIVE TELEMETRY:\n{telemetry_report}"
     )
     try:
-        llm = load_fast_weather_llm()
-        ai_msg = llm.invoke(prompt)
-        return extract_final_text(ai_msg)
+        return _invoke_gemini_with_fallback(prompt)
     except Exception:
         return f"### {city_title} — Live Telemetry Bulletin\n\n```\n{telemetry_report}\n```"
 
@@ -613,9 +632,7 @@ def answer_weather_agent_question(question: str, active_city: str, chat_history:
         f"LIVE TELEMETRY:\n{telemetry_report}"
     )
     try:
-        llm = load_fast_weather_llm()
-        ai_msg = llm.invoke(prompt)
-        return extract_final_text(ai_msg)
+        return _invoke_gemini_with_fallback(prompt)
     except Exception as exc:
         return f"I couldn't reach the AI model right now ({exc}), but here is the live telemetry for **{target_city}**:\n\n```\n{telemetry_report}\n```"
 
